@@ -1,0 +1,23 @@
+{
+  "checkpoint": "model_36545.pt",
+  "checkpoint_sha256": "b41f4fd0e755ac39be93dd307bfe9c986a8b8f7d392063e03cf65de00b775ecd",
+  "onnx_sha256": "dc838f6f1a6da6bb72a1de34f1b6c1fe030146ed190dc8a2cdf8f13df32a46d1",
+  "seed": 77,
+  "steps_per_segment": 50,
+  "action_dim": 29,
+  "atol": 1e-05,
+  "segment_max_abs_error": {
+    "stand": 2.5331974029541016e-07,
+    "step": 3.5762786865234375e-07,
+    "spin_left": 3.5762786865234375e-07,
+    "spin_right": 2.980232238769531e-07,
+    "forward": 2.980232238769531e-07,
+    "forward_left": 3.5762786865234375e-07,
+    "forward_recenter": 3.5762786865234375e-07,
+    "stop": 3.5762786865234375e-07,
+    "backward_restart": 3.5762786865234375e-07,
+    "backward_right": 3.5762786865234375e-07,
+    "backward_recenter": 1.7881393432617188e-07,
+    "stop_again": 2.384185791015625e-07
+  }
+}

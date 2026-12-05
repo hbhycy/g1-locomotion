@@ -1,0 +1,2409 @@
+diff --git a/deploy/include/FSM/BaseState.h b/deploy/include/FSM/BaseState.h
+index 8d621fe..f886a46 100644
+--- a/deploy/include/FSM/BaseState.h
++++ b/deploy/include/FSM/BaseState.h
+@@ -9,6 +9,7 @@
+ #include <utility>
+ 
+ inline boost::bimap<int, std::string> FSMStringMap;
++inline constexpr double kFsmPeriodSeconds = 0.001;
+ 
+ class BaseState
+ {
+@@ -18,9 +19,13 @@ public:
+         FSMStringMap.insert({state, state_string});
+     }
+ 
++    virtual ~BaseState() = default;
++    virtual bool can_enter() const { return true; }
+     virtual void enter() {}
+ 
+     virtual void pre_run() {}
++
++    virtual int safety_transition() { return 0; }
+     virtual void run() {}
+     virtual void post_run() {}
+ 
+diff --git a/deploy/include/FSM/CommissioningGuard.h b/deploy/include/FSM/CommissioningGuard.h
+new file mode 100644
+index 0000000..cdeea6a
+--- /dev/null
++++ b/deploy/include/FSM/CommissioningGuard.h
+@@ -0,0 +1,136 @@
++#pragma once
++
++#include <Eigen/Geometry>
++#include <algorithm>
++#include <array>
++#include <chrono>
++#include <cmath>
++#include <cstdint>
++#include <stdexcept>
++#include <yaml-cpp/yaml.h>
++#include "BaseState.h"
++
++class CommissioningGuard {
++public:
++    using Clock = std::chrono::steady_clock;
++
++    explicit CommissioningGuard(const YAML::Node& config)
++        : timeout_(config["lowstate_timeout_ms"].as<int>()),
++          policy_timeout_(config["policy_timeout_ms"].as<int>()),
++          stand_tolerance_(config["stand_tolerance_rad"].as<float>())
++    {
++        const auto tilt = config["tilt_limit_rad"].as<float>();
++        if (timeout_.count() <= 0 || !std::isfinite(tilt) || tilt <= 0 || tilt >= std::acos(-1.0f)) {
++            throw std::invalid_argument("Invalid first-day LowState timeout or tilt limit");
++        }
++        if (policy_timeout_.count() <= 0) {
++            throw std::invalid_argument("First-day policy timeout must be positive");
++        }
++        if (!std::isfinite(stand_tolerance_) || stand_tolerance_ <= 0) {
++            throw std::invalid_argument("First-day stand tolerance must be finite and positive");
++        }
++        min_upright_ = std::cos(tilt);
++        const auto joints = config["joint_limits"];
++        if (!joints.IsSequence() || joints.size() != limits_.size()) {
++            throw std::invalid_argument("First-day profile requires limits for 29 motor slots");
++        }
++        for (std::size_t i = 0; i < limits_.size(); ++i) {
++            const auto v = joints[i].as<std::array<float, 3>>();
++            if (!std::isfinite(v[0]) || !std::isfinite(v[1]) || !std::isfinite(v[2]) || v[0] >= v[1] || v[2] <= 0) {
++                throw std::invalid_argument("Invalid first-day joint bounds or target slew rate");
++            }
++            limits_[i] = {v[0], v[1], v[2]};
++        }
++    }
++
++    template <class LowState>
++    void observe(const LowState& msg, bool passive) {
++        const auto now = Clock::now();
++        step_seconds_ = std::min(kFsmPeriodSeconds, std::chrono::duration<double>(now - observed_at_).count());
++        observed_at_ = now;
++        const auto tick = msg.tick();
++        if (!have_tick_) {
++            have_tick_ = true;
++            last_tick_ = tick;
++        } else if (tick != last_tick_) {
++            const std::uint32_t delta = tick - last_tick_;
++            advanced_at_ = delta <= 0x7fffffffU ? now : Clock::time_point{};
++            last_tick_ = tick;
++        }
++        input_fault_ = nullptr;
++        compatible_mode_ = msg.mode_machine() == 5;
++        if (advanced_at_ == Clock::time_point{} || now - advanced_at_ >= timeout_) {
++            input_fault_ = "LowState source tick timeout";
++        } else if (!compatible_mode_) {
++            input_fault_ = "unexpected G1 motor interface mode";
++        }
++        const auto& q = msg.imu_state().quaternion();
++        const Eigen::Quaternionf imu(q[0], q[1], q[2], q[3]);
++        const float norm2 = imu.squaredNorm();
++        if ((!std::isfinite(norm2) || norm2 < 1e-6f || imu.normalized().toRotationMatrix()(2, 2) < min_upright_) && !input_fault_) {
++            input_fault_ = "invalid or tilted IMU orientation";
++        }
++        for (std::size_t i = 0; i < limits_.size(); ++i) {
++            const float q_measured = msg.motor_state()[i].q();
++            const auto& limit = limits_[i];
++            if ((!std::isfinite(q_measured) || q_measured < limit.min || q_measured > limit.max) && !input_fault_) {
++                input_fault_ = "measured joint position outside the first-day bounds";
++            }
++            if (passive) previous_[i] = q_measured;
++        }
++        if (passive) target_fault_ = false;
++    }
++
++    const char* fault() const {
++        return input_fault_ ? input_fault_ : target_fault_ ? "non-finite actuator target" : nullptr;
++    }
++
++    bool compatible_mode() const { return compatible_mode_; }
++    std::chrono::milliseconds policy_timeout() const { return policy_timeout_; }
++
++    template <class LowState, class Pose>
++    bool at_stand_pose(const LowState& msg, const Pose& pose) const {
++        if (pose.size() != limits_.size()) return false;
++        for (std::size_t i = 0; i < limits_.size(); ++i) {
++            if (!(std::abs(msg.motor_state()[i].q() - pose[i]) <= stand_tolerance_)) return false;
++        }
++        return true;
++    }
++
++    template <class LowCmd>
++    bool limit_targets(LowCmd& message) {
++        for (std::size_t i = 0; i < limits_.size(); ++i) {
++            if (!std::isfinite(message.motor_cmd()[i].q())) {
++                target_fault_ = true;
++                return false;
++            }
++        }
++        for (std::size_t i = 0; i < limits_.size(); ++i) {
++            auto& target = message.motor_cmd()[i].q();
++            const auto& limit = limits_[i];
++            const float max_step = static_cast<float>(limit.max_rate * step_seconds_);
++            const float low = std::max(limit.min, previous_[i] - max_step);
++            const float high = std::min(limit.max, previous_[i] + max_step);
++            target = std::clamp(target, low, high);
++            previous_[i] = target;
++        }
++        return true;
++    }
++
++private:
++    struct JointLimit { float min, max, max_rate; };
++    std::array<JointLimit, 29> limits_{};
++    std::array<float, 29> previous_{};
++    std::chrono::milliseconds timeout_;
++    std::chrono::milliseconds policy_timeout_;
++    float stand_tolerance_;
++    float min_upright_;
++    double step_seconds_ = kFsmPeriodSeconds;
++    Clock::time_point observed_at_{};
++    Clock::time_point advanced_at_{};
++    std::uint32_t last_tick_{};
++    bool have_tick_ = false;
++    bool compatible_mode_ = false;
++    const char* input_fault_ = nullptr;
++    bool target_fault_ = false;
++};
+diff --git a/deploy/include/FSM/CtrlFSM.h b/deploy/include/FSM/CtrlFSM.h
+index 62aacf2..301aba5 100644
+--- a/deploy/include/FSM/CtrlFSM.h
++++ b/deploy/include/FSM/CtrlFSM.h
+@@ -70,29 +70,21 @@ public:
+         states.push_back(std::move(state));
+     }
+     
+-    ~CtrlFSM()
+-    {
+-        states.clear();
+-    }
+-
+     std::vector<std::shared_ptr<BaseState>> states;
+ private:
+-    const double dt = 0.001;
++    const double dt = kFsmPeriodSeconds;
+ 
+     void run_()
+     {
+         currentState->pre_run();
+-        currentState->run();
+-        currentState->post_run();
+-        
+-        // Check if need to change state
+-        int nextStateMode = 0;
+-        for(int i(0); i<currentState->registered_checks.size(); i++)
+-        {
+-            if(currentState->registered_checks[i].first())
++        int nextStateMode = currentState->safety_transition();
++        if (nextStateMode == 0) {
++            for (const auto& [check, target] : currentState->registered_checks)
+             {
+-                nextStateMode = currentState->registered_checks[i].second;
+-                break;
++                if (check()) {
++                    nextStateMode = target;
++                    break;
++                }
+             }
+         }
+ 
+@@ -102,6 +94,7 @@ private:
+             {
+                 if(state->isState(nextStateMode))
+                 {
++                    if (!state->can_enter()) break;
+                     spdlog::info("FSM: Change state from {} to {}", currentState->getStateString(), state->getStateString());
+                     currentState->exit();
+                     currentState = state;
+@@ -110,8 +103,10 @@ private:
+                 }
+             }
+         }
++        currentState->run();
++        currentState->post_run();
+     }
+ 
+     std::shared_ptr<BaseState> currentState;
+     unitree::common::RecurrentThreadPtr fsm_thread_;
+-};
+\ No newline at end of file
++};
+diff --git a/deploy/include/FSM/FSMState.h b/deploy/include/FSM/FSMState.h
+index cbbc2af..e37655d 100644
+--- a/deploy/include/FSM/FSMState.h
++++ b/deploy/include/FSM/FSMState.h
+@@ -1,8 +1,13 @@
+ #pragma once
+ 
++#include <atomic>
+ #include "Types.h"
++#include "unitree_articulation.h"
+ #include "param.h"
+ #include "FSM/BaseState.h"
++#ifdef G1_COMMISSIONING_ENABLED
++#include "FSM/CommissioningGuard.h"
++#endif
+ #include "isaaclab/devices/keyboard/keyboard.h"
+ #include "unitree_joystick_dsl.hpp"
+ 
+@@ -14,6 +19,24 @@ public:
+     {
+         spdlog::info("Initializing State_{} ...", state_string);
+ 
++        if (const auto simulation = param::config["simulation"]) {
++            if (state_string == "Passive") {
++                registered_checks.emplace_back(
++                    [] { return !sim_stand_requested.exchange(true); },
++                    FSMStringMap.right.at("FixStand"));
++            } else if (state_string == "FixStand") {
++                const auto walk_tick = simulation["walk_tick_ms"].as<unsigned>();
++                registered_checks.emplace_back(
++                    [walk_tick, require_command = simulation["keyboard"].as<bool>(false) &&
++                                             !param::config["FSM"]["Velocity"]["stationary_policy_dir"]] {
++                        std::lock_guard<std::mutex> lock(lowstate->mutex_);
++                        return !lowstate->isTimeout() && lowstate->msg_.tick() >= walk_tick
++                            && (!require_command || sim_keyboard_vx(lowstate->msg_) > 0);
++                    },
++                    FSMStringMap.right.at("Velocity"));
++            }
++        }
++
+         auto transitions = param::config["FSM"][state_string]["transitions"];
+ 
+         if(transitions)
+@@ -37,7 +60,17 @@ public:
+                 auto func = unitree::common::dsl::Compile(*ast);
+                 registered_checks.emplace_back(
+                     std::make_pair(
+-                        [func]()->bool{ return func(FSMState::lowstate->joystick); },
++                        [this, func, entering_active = it->first != "Passive", entering_velocity = it->first == "Velocity"] {
++                            auto& joystick = lowstate->joystick;
++#ifdef G1_COMMISSIONING_ENABLED
++                            if (commissioning && entering_active && commissioning->fault()) return false;
++                            if (commissioning && entering_velocity &&
++                                (!commissioning_ready_for_velocity() || !(std::abs(joystick.lx()) <= 0.05f &&
++                                 std::abs(joystick.ly()) <= 0.05f && std::abs(joystick.rx()) <= 0.05f &&
++                                 std::abs(joystick.ry()) <= 0.05f))) return false;
++#endif
++                            return func(joystick);
++                        },
+                         fsm_id
+                     )
+                 );
+@@ -57,14 +90,57 @@ public:
+     {
+         lowstate->update();
+         if(keyboard) keyboard->update();
++#ifdef G1_COMMISSIONING_ENABLED
++        if (commissioning) {
++            std::lock_guard<std::mutex> state_lock(lowstate->mutex_);
++            commissioning->observe(lowstate->msg_, getStateString() == "Passive");
++        }
++#endif
++        lowcmd->lock();
++    }
++
++    int safety_transition() override
++    {
++#ifdef G1_COMMISSIONING_ENABLED
++        if (commissioning && getStateString() != "Passive") {
++            if (const char* reason = commissioning->fault()) {
++                spdlog::warn("First-day guard requested Passive: {}", reason);
++                return FSMStringMap.right.at("Passive");
++            }
++        }
++#endif
++        return 0;
+     }
+ 
+     void post_run()
+     {
++#ifdef G1_COMMISSIONING_ENABLED
++        if (commissioning) {
++            if (!commissioning->compatible_mode()) {
++                lowcmd->unlock();
++                return;
++            }
++            if (getStateString() == "Passive") {
++                for (auto& motor : lowcmd->msg_.motor_cmd()) {
++                    if (!std::isfinite(motor.q())) motor.q() = 0.0f;
++                }
++            } else if (!commissioning->limit_targets(lowcmd->msg_)) {
++                lowcmd->unlock();
++                return;
++            }
++        }
++#endif
+         lowcmd->unlockAndPublish();
+     }
+ 
++    inline static std::atomic<bool> sim_stand_requested{false};
++#ifdef G1_COMMISSIONING_ENABLED
++    inline static std::unique_ptr<CommissioningGuard> commissioning;
++#endif
+     static std::unique_ptr<LowCmd_t> lowcmd;
+     static std::shared_ptr<LowState_t> lowstate;
+     static std::shared_ptr<Keyboard> keyboard;
+-};
+\ No newline at end of file
++
++protected:
++    virtual bool commissioning_ready_for_velocity() const { return true; }
++};
+diff --git a/deploy/include/FSM/State_FixStand.h b/deploy/include/FSM/State_FixStand.h
+index 6c7a783..f6091b4 100644
+--- a/deploy/include/FSM/State_FixStand.h
++++ b/deploy/include/FSM/State_FixStand.h
+@@ -31,13 +31,21 @@ public:
+         }
+ 
+ 
+-        // set initial position
+-        std::vector<float> q0;
+-        for(int i(0); i < kp.size(); ++i) {
+-            q0.push_back(lowcmd->msg_.motor_cmd()[i].q());
++        auto& initial_pose = qs_.front();
++        initial_pose.resize(kp.size());
++        if (param::config["simulation"]) {
++            // Automatic simulation entry can precede the first Passive command.
++            std::lock_guard<std::mutex> state_lock(lowstate->mutex_);
++            for (std::size_t i = 0; i < initial_pose.size(); ++i) {
++                initial_pose[i] = lowstate->msg_.motor_state()[i].q();
++            }
++        } else {
++            for (std::size_t i = 0; i < initial_pose.size(); ++i) {
++                initial_pose[i] = lowcmd->msg_.motor_cmd()[i].q();
++            }
+         }
+-        qs_[0] = q0;
+         t0_ = (double)unitree::common::GetCurrentTimeMillisecond() * 1e-3;
++        stand_started_ = std::chrono::steady_clock::now();
+     }
+ 
+     void run()
+@@ -51,9 +59,19 @@ public:
+     }
+ 
+ private:
++#ifdef G1_COMMISSIONING_ENABLED
++    bool commissioning_ready_for_velocity() const override
++    {
++        if (std::chrono::steady_clock::now() - stand_started_ < std::chrono::duration<float>(ts_.back())) return false;
++        std::lock_guard<std::mutex> state_lock(lowstate->mutex_);
++        return commissioning->at_stand_pose(lowstate->msg_, qs_.back());
++    }
++#endif
++
+     double t0_;
++    std::chrono::steady_clock::time_point stand_started_;
+     std::vector<float> ts_;
+     std::vector<std::vector<float>> qs_;
+ };
+ 
+-REGISTER_FSM(State_FixStand)
+\ No newline at end of file
++REGISTER_FSM(State_FixStand)
+diff --git a/deploy/include/FSM/State_RLBase.h b/deploy/include/FSM/State_RLBase.h
+index 059a62f..6c85cd2 100644
+--- a/deploy/include/FSM/State_RLBase.h
++++ b/deploy/include/FSM/State_RLBase.h
+@@ -3,6 +3,8 @@
+ 
+ #pragma once
+ 
++#include <chrono>
++#include <thread>
+ #include "FSMState.h"
+ #include "isaaclab/envs/mdp/actions/joint_actions.h"
+ #include "isaaclab/envs/mdp/terminations.h"
+@@ -11,9 +13,46 @@ class State_RLBase : public FSMState
+ {
+ public:
+     State_RLBase(int state_mode, std::string state_string);
+-    
+-    void enter()
++
++    ~State_RLBase() override
++    {
++        policy_thread_running = false;
++        if (policy_thread.joinable()) policy_thread.join();
++    }
++
++#ifdef G1_COMMISSIONING_ENABLED
++    bool can_enter() const override
++    {
++        // A stopped worker may still be inside ONNX Runtime. Keep its environment alive
++        // and require a new Velocity request after it has returned.
++        return !commissioning || policy_thread_finished.load();
++    }
++
++    int safety_transition() override
++    {
++        if (const int destination = FSMState::safety_transition()) return destination;
++        if (commissioning) {
++            const char* reason;
++            {
++                std::lock_guard<std::mutex> lock(target_mutex);
++                reason = policy_fault;
++                if (!reason && Clock::now() - last_target_at >= commissioning->policy_timeout()) {
++                    reason = "policy action timeout";
++                }
++            }
++            if (reason) {
++                spdlog::warn("First-day guard requested Passive: {}", reason);
++                return FSMStringMap.right.at("Passive");
++            }
++        }
++        return 0;
++    }
++#endif
++
++    void enter() override
+     {
++        // The FSM only enters once a previous commissioning worker has finished.
++        if (policy_thread.joinable()) policy_thread.join();
+         // set gain
+         for (int i = 0; i < env->robot->data.joint_stiffness.size(); ++i)
+         {
+@@ -25,42 +64,107 @@ public:
+ 
+         env->robot->update();
+         // Start policy thread
++        {
++            std::lock_guard<std::mutex> lock(target_mutex);
++            target.clear();
++#ifdef G1_COMMISSIONING_ENABLED
++            last_target_at = Clock::now();
++            policy_fault = nullptr;
++#endif
++        }
+         policy_thread_running = true;
+-        policy_thread = std::thread([this]{
+-            using clock = std::chrono::high_resolution_clock;
+-            const std::chrono::duration<double> desiredDuration(env->step_dt);
+-            const auto dt = std::chrono::duration_cast<clock::duration>(desiredDuration);
+-
+-            // Initialize timing
+-            auto sleepTill = clock::now() + dt;
+-            env->reset();
+-
+-            while (policy_thread_running)
+-            {
+-                env->step();
+-
+-                // Sleep
+-                std::this_thread::sleep_until(sleepTill);
+-                sleepTill += dt;
++        policy_thread_finished = false;
++        try {
++            policy_thread = std::thread([this] {
++                try {
++                    run_policy();
++                } catch (const std::exception& error) {
++#ifdef G1_COMMISSIONING_ENABLED
++                    if (!commissioning) throw;
++                    {
++                        std::lock_guard<std::mutex> lock(target_mutex);
++                        policy_fault = "policy execution failure";
++                    }
++                    spdlog::error("Velocity policy worker failed: {}", error.what());
++#else
++                    throw;
++#endif
++                }
++                policy_thread_finished = true;
++            });
++        } catch (const std::system_error& error) {
++#ifdef G1_COMMISSIONING_ENABLED
++            if (commissioning) {
++                policy_thread_running = false;
++                policy_thread_finished = true;
++                {
++                    std::lock_guard<std::mutex> lock(target_mutex);
++                    policy_fault = "policy worker startup failure";
++                }
++                spdlog::error("Cannot start Velocity policy worker: {}", error.what());
++                return;
+             }
+-        });
++#endif
++            throw;
++        }
+     }
+ 
+-    void run();
++    void run() override;
+     
+-    void exit()
++    void exit() override
+     {
+         policy_thread_running = false;
++#ifdef G1_COMMISSIONING_ENABLED
++        // A live control loop must publish the next state's command without waiting on inference.
++        if (commissioning) return;
++#endif
+         if (policy_thread.joinable()) {
+             policy_thread.join();
+         }
+     }
+ 
+ private:
++    using Clock = std::chrono::steady_clock;
++
++    void run_policy()
++    {
++        const auto dt = std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(env->step_dt));
++        auto next = Clock::now() + dt;
++        env->reset();
++        while (policy_thread_running) {
++            env->step();
++            auto next_target = env->action_manager->processed_actions();
++            {
++                std::lock_guard<std::mutex> lock(target_mutex);
++                if (!policy_thread_running) break;
++#ifdef G1_COMMISSIONING_ENABLED
++                if (commissioning) {
++                    const auto now = Clock::now();
++                    if (now - last_target_at >= commissioning->policy_timeout()) {
++                        policy_fault = "policy action timeout";
++                        break;
++                    }
++                    last_target_at = now;
++                }
++#endif
++                target = std::move(next_target);
++            }
++            std::this_thread::sleep_until(next);
++            next += dt;
++        }
++    }
++
+     std::unique_ptr<isaaclab::ManagerBasedRLEnv> env;
+ 
+     std::thread policy_thread;
+-    bool policy_thread_running = false;
++    std::atomic<bool> policy_thread_running{false};
++    std::atomic<bool> policy_thread_finished{true};
++    std::mutex target_mutex;
++    std::vector<float> target;
++#ifdef G1_COMMISSIONING_ENABLED
++    Clock::time_point last_target_at{};
++    const char* policy_fault = nullptr;
++#endif
+ };
+ 
+ REGISTER_FSM(State_RLBase)
+diff --git a/deploy/include/isaaclab/algorithms/algorithms.h b/deploy/include/isaaclab/algorithms/algorithms.h
+index 3e66adb..b339869 100644
+--- a/deploy/include/isaaclab/algorithms/algorithms.h
++++ b/deploy/include/isaaclab/algorithms/algorithms.h
+@@ -33,6 +33,7 @@ public:
+     {
+         // Init Model
+         env = Ort::Env(ORT_LOGGING_LEVEL_WARNING, "onnx_model");
++        session_options.SetIntraOpNumThreads(1);
+         session_options.SetGraphOptimizationLevel(ORT_ENABLE_EXTENDED);
+ 
+         session = std::make_unique<Ort::Session>(env, model_path.c_str(), session_options);
+diff --git a/deploy/include/isaaclab/assets/articulation/articulation.h b/deploy/include/isaaclab/assets/articulation/articulation.h
+index 6db9f40..ae07ca8 100644
+--- a/deploy/include/isaaclab/assets/articulation/articulation.h
++++ b/deploy/include/isaaclab/assets/articulation/articulation.h
+@@ -38,6 +38,12 @@ struct ArticulationData
+ 
+     std::vector<float> joint_ids_map;
+ 
++    unsigned sim_tick_ms = 0;
++    float sim_command_vx = 0;
++    float command_vx = 0;
++    float command_vy = 0;
++    float command_wz = 0;
++    bool gear_fast = false;
+     unitree::common::UnitreeJoystick* joystick = nullptr;
+ };
+ 
+@@ -51,4 +57,4 @@ public:
+     ArticulationData data;
+ };
+ 
+-};
+\ No newline at end of file
++};
+diff --git a/deploy/include/isaaclab/envs/manager_based_rl_env.h b/deploy/include/isaaclab/envs/manager_based_rl_env.h
+index 03316bf..e2cf83f 100644
+--- a/deploy/include/isaaclab/envs/manager_based_rl_env.h
++++ b/deploy/include/isaaclab/envs/manager_based_rl_env.h
+@@ -10,6 +10,11 @@
+ #include "isaaclab/assets/articulation/articulation.h"
+ #include "isaaclab/algorithms/algorithms.h"
+ #include <iostream>
++#include <fstream>
++#include <iomanip>
++#include <chrono>
++#include <filesystem>
++#include <stdexcept>
+ #include "isaaclab/utils/utils.h"
+ 
+ namespace isaaclab
+@@ -45,11 +50,27 @@ public:
+         // load managers
+         action_manager = std::make_unique<ActionManager>(cfg["actions"], this);
+         observation_manager = std::make_unique<ObservationManager>(cfg["observations"], this);
++        validate_interface_contract();
++#ifdef G1_COMMISSIONING_PHASE_BENCH
++        if (const auto phase = cfg["observations"]["gait_phase"]) {
++            const auto params = phase["params"];
++            bench_mask_inactive_command = params["bench_mask_inactive_command"].as<bool>(false);
++            if (bench_mask_inactive_command && !params["bench_start_phase_deg"]) {
++                throw std::invalid_argument("Bench command masking requires an explicit start phase");
++            }
++        }
++#endif
+     }
+ 
+     void reset()
+     {
+         global_phase = 0;
++        moving_phase_steps = 0;
++#ifdef G1_COMMISSIONING_PHASE_BENCH
++        bench_phase_enter_samples = 0;
++        bench_phase_exit_samples = 0;
++        bench_phase_requalify = false;
++#endif
+         episode_length = 0;
+         robot->update();
+         action_manager->reset();
+@@ -61,10 +82,29 @@ public:
+         episode_length += 1;
+         robot->update();
+         auto obs = observation_manager->compute();
+-        auto action = alg->act(obs);
++#ifdef G1_COMMISSIONING_PHASE_BENCH
++        if (bench_mask_inactive_command && moving_phase_steps == 0) {
++            // The first-day G1 actor starts with three gyro, three gravity, then three velocity inputs.
++            auto& actor = obs.at("obs");
++            if (actor.size() != 98) throw std::runtime_error("Bench command masking requires the 98-value G1 actor input");
++            actor[6] = actor[7] = actor[8] = 0.0f;
++        }
++#endif
++        auto& runner = stationary_alg && robot->data.sim_command_vx == 0.0f
++            ? *stationary_alg : *alg;
++        auto action = runner.act(obs);
+         action_manager->process_action(action);
++        write_telemetry(obs.at("obs"), action, action_manager->processed_actions());
++        if (trace.is_open()) {
++            trace << episode_length << ',' << robot->data.sim_tick_ms;
++            for (float v : obs.at("obs")) trace << ',' << v;
++            for (float v : action) trace << ',' << v;
++            for (float v : action_manager->processed_actions()) trace << ',' << v;
++            trace << '\n';
++        }
+     }
+ 
++    std::ofstream trace;
+     float step_dt;
+     
+     YAML::Node cfg;
+@@ -73,8 +113,86 @@ public:
+     std::unique_ptr<ActionManager> action_manager;
+     std::shared_ptr<Articulation> robot;
+     std::unique_ptr<Algorithms> alg;
++    std::unique_ptr<Algorithms> stationary_alg;
+     long episode_length = 0;
+     float global_phase = 0.0f;
++    long moving_phase_steps = 0;
++#ifdef G1_COMMISSIONING_PHASE_BENCH
++    int bench_phase_enter_samples = 0;
++    int bench_phase_exit_samples = 0;
++    bool bench_phase_requalify = false;
++#endif
++
++private:
++#ifdef G1_COMMISSIONING_PHASE_BENCH
++    bool bench_mask_inactive_command = false;
++#endif
++    void validate_interface_contract()
++    {
++        const auto contract = cfg["interface_contract"];
++        if (!contract) return;
++
++        const auto expected_dt = contract["step_dt"].as<float>(step_dt);
++        if (std::abs(expected_dt - step_dt) > 1e-6f)
++            throw std::runtime_error("Interface contract step_dt does not match deployment config");
++
++        const auto expected_joints = contract["joint_count"].as<std::size_t>(robot->data.joint_ids_map.size());
++        if (expected_joints != robot->data.joint_ids_map.size())
++            throw std::runtime_error("Interface contract joint_count does not match deployment config");
++
++        const auto expected_actions = contract["action_dim"].as<std::size_t>(action_manager->total_action_dim());
++        if (expected_actions != static_cast<std::size_t>(action_manager->total_action_dim()))
++            throw std::runtime_error("Interface contract action_dim does not match deployment config");
++
++        const auto expected_obs = contract["actor_observation_dim"].as<std::size_t>(0);
++        if (expected_obs != 0) {
++            const auto obs = observation_manager->compute();
++            const auto obs_it = obs.find("obs");
++            if (obs_it == obs.end() || obs_it->second.size() != expected_obs)
++                throw std::runtime_error("Interface contract actor_observation_dim does not match deployment config");
++        }
++    }
++
++    void write_telemetry(const std::vector<float>& obs,
++                         const std::vector<float>& raw_action,
++                         const std::vector<float>& processed_action)
++    {
++        const auto path_node = cfg["telemetry"];
++        if (!path_node) return;
++        if (!telemetry.is_open()) {
++            const auto path = std::filesystem::path(path_node.as<std::string>());
++            if (!path.parent_path().empty()) std::filesystem::create_directories(path.parent_path());
++            telemetry.open(path);
++            if (!telemetry) throw std::runtime_error("Cannot open telemetry CSV: " + path.string());
++            telemetry << std::setprecision(9);
++            telemetry << "step,sim_tick_ms,wall_time_ns,gear_fast,command_vx,command_vy,command_wz";
++            for (int i = 0; i < 3; ++i) telemetry << ",root_ang_vel_" << i;
++            for (int i = 0; i < 3; ++i) telemetry << ",projected_gravity_" << i;
++            for (size_t i = 0; i < robot->data.joint_pos.size(); ++i) telemetry << ",joint_pos_" << i;
++            for (size_t i = 0; i < robot->data.joint_vel.size(); ++i) telemetry << ",joint_vel_" << i;
++            for (size_t i = 0; i < obs.size(); ++i) telemetry << ",obs_" << i;
++            for (size_t i = 0; i < raw_action.size(); ++i) telemetry << ",raw_action_" << i;
++            for (size_t i = 0; i < processed_action.size(); ++i) telemetry << ",target_" << i;
++            telemetry << '\n';
++        }
++
++        const auto wall_time = std::chrono::duration_cast<std::chrono::nanoseconds>(
++            std::chrono::system_clock::now().time_since_epoch()).count();
++        telemetry << episode_length << ',' << robot->data.sim_tick_ms << ',' << wall_time << ','
++                  << (robot->data.gear_fast ? 1 : 0) << ','
++                  << robot->data.command_vx << ',' << robot->data.command_vy << ',' << robot->data.command_wz;
++        for (int i = 0; i < 3; ++i) telemetry << ',' << robot->data.root_ang_vel_b[i];
++        for (int i = 0; i < 3; ++i) telemetry << ',' << robot->data.projected_gravity_b[i];
++        for (const auto value : robot->data.joint_pos) telemetry << ',' << value;
++        for (const auto value : robot->data.joint_vel) telemetry << ',' << value;
++        for (const auto value : obs) telemetry << ',' << value;
++        for (const auto value : raw_action) telemetry << ',' << value;
++        for (const auto value : processed_action) telemetry << ',' << value;
++        telemetry << '\n';
++        telemetry.flush();
++    }
++
++    std::ofstream telemetry;
+ };
+ 
+-};
+\ No newline at end of file
++};
+diff --git a/deploy/include/isaaclab/envs/mdp/observations/observations.h b/deploy/include/isaaclab/envs/mdp/observations/observations.h
+index e80f48c..6e50d68 100644
+--- a/deploy/include/isaaclab/envs/mdp/observations/observations.h
++++ b/deploy/include/isaaclab/envs/mdp/observations/observations.h
+@@ -110,14 +110,35 @@ REGISTER_OBSERVATION(last_action)
+ 
+ REGISTER_OBSERVATION(velocity_commands)
+ {
++    const auto base = env->cfg["commands"]["base_velocity"];
++    if (base["keyboard"].as<bool>(false)) {
++        env->robot->data.command_vx = env->robot->data.sim_command_vx;
++        env->robot->data.command_vy = 0.0f;
++        env->robot->data.command_wz = 0.0f;
++        return {env->robot->data.command_vx, env->robot->data.command_vy, env->robot->data.command_wz};
++    }
++    if (const auto fixed = base["fixed"]) {
++        const auto command = fixed.as<std::vector<float>>();
++        if (command.size() != 3) throw std::runtime_error("base_velocity.fixed must have 3 values");
++        env->robot->data.command_vx = command[0];
++        env->robot->data.command_vy = command[1];
++        env->robot->data.command_wz = command[2];
++        return command;
++    }
+     std::vector<float> obs(3);
+     auto & joystick = env->robot->data.joystick;
+ 
+     const auto cfg = env->cfg["commands"]["base_velocity"]["ranges"];
+ 
+-    obs[0] = std::clamp(joystick->ly(), cfg["lin_vel_x"][0].as<float>(), cfg["lin_vel_x"][1].as<float>());
++    const bool button_gears = base["gear_buttons"].as<bool>(false);
++    const float gear_scale = button_gears ? (env->robot->data.gear_fast ? 1.0f : 0.3f) : 1.0f;
++    const float forward_scale = base["forward_axis_scale"].as<float>(1.0f);
++    obs[0] = std::clamp(joystick->ly() * gear_scale * forward_scale, cfg["lin_vel_x"][0].as<float>(), cfg["lin_vel_x"][1].as<float>());
+     obs[1] = std::clamp(-joystick->lx(), cfg["lin_vel_y"][0].as<float>(), cfg["lin_vel_y"][1].as<float>());
+     obs[2] = std::clamp(-joystick->rx(), cfg["ang_vel_z"][0].as<float>(), cfg["ang_vel_z"][1].as<float>());
++    env->robot->data.command_vx = obs[0];
++    env->robot->data.command_vy = obs[1];
++    env->robot->data.command_wz = obs[2];
+ 
+     return obs;
+ }
+@@ -127,21 +148,75 @@ REGISTER_OBSERVATION(gait_phase)
+     float period = params["period"].as<float>();
+     float delta_phase = env->step_dt * (1.0f / period);
+ 
+-    env->global_phase += delta_phase;
+-    env->global_phase = std::fmod(env->global_phase, 1.0f);
+-
+-    auto cmd = isaaclab::mdp::velocity_commands(env, params);
+-    float cmd_norm = std::sqrt(
+-        cmd[0] * cmd[0] +
+-        cmd[1] * cmd[1] +
+-        cmd[2] * cmd[2]
+-    );
++    const auto cmd = isaaclab::mdp::velocity_commands(env, params);
++    const float cmd_norm = std::sqrt(cmd[0] * cmd[0] + cmd[1] * cmd[1] + cmd[2] * cmd[2]);
++#ifdef G1_COMMISSIONING_PHASE_BENCH
++    if (const auto start = params["bench_start_phase_deg"]) {
++        const auto enter = params["bench_phase_enter_m_s"].as<float>(0.1f);
++        const auto exit = params["bench_phase_exit_m_s"].as<float>(0.1f);
++        const auto enter_frames = params["bench_phase_enter_frames"].as<int>(1);
++        const auto early_frames = params["bench_early_release_frames"].as<int>(0);
++        const auto early_exit_samples = params["bench_early_exit_samples"].as<int>(1);
++        const auto requalify_frames = params["bench_requalify_frames"].as<int>(0);
++        if (env->episode_length == 0 || cmd_norm < exit) {
++            env->moving_phase_steps = 0;
++            env->bench_phase_enter_samples = 0;
++            env->bench_phase_exit_samples = 0;
++            env->bench_phase_requalify = false;
++            return {0.0f, 0.0f};
++        }
++        const bool early = env->moving_phase_steps > 0 &&
++            (env->moving_phase_steps < early_frames || env->bench_phase_exit_samples > 0);
++        if (early) {
++            env->bench_phase_exit_samples = cmd_norm < enter ? env->bench_phase_exit_samples + 1 : 0;
++            if (env->bench_phase_exit_samples >= early_exit_samples) {
++                env->moving_phase_steps = 0;
++                env->bench_phase_enter_samples = 0;
++                env->bench_phase_exit_samples = 0;
++                env->bench_phase_requalify = requalify_frames > 0;
++                return {0.0f, 0.0f};
++            }
++        }
++        if (env->moving_phase_steps == 0) {
++            const auto threshold = env->bench_phase_requalify ? params["bench_requalify_enter_m_s"].as<float>() : enter;
++            const auto samples = env->bench_phase_requalify ? requalify_frames : enter_frames;
++            env->bench_phase_enter_samples = cmd_norm >= threshold ? env->bench_phase_enter_samples + 1 : 0;
++            if (env->bench_phase_enter_samples < samples) return {0.0f, 0.0f};
++            env->bench_phase_requalify = false;
++        }
++        const auto step = env->moving_phase_steps++;
++        const auto phase = start.as<double>() / 360.0 + step * static_cast<double>(env->step_dt) / period;
++        const auto angle = 2.0 * M_PI * std::fmod(phase, 1.0);
++        return {static_cast<float>(std::sin(angle)), static_cast<float>(std::cos(angle))};
++    }
++#endif
++    const auto base = env->cfg["commands"]["base_velocity"];
++    const bool keyboard_step = base["keyboard_modes"].as<bool>(false) &&
++                               env->robot->data.joystick &&
++                               env->robot->data.joystick->A.pressed;
++    if (env->cfg["commands"]["base_velocity"]["keyboard"].as<bool>(false)) {
++        if (cmd_norm < 0.1f) {
++            env->moving_phase_steps = 0;
++            return {0.0f, 0.0f};
++        }
++        // ObservationManager calls gait_phase before the policy begins and during reset.
++        const auto step = env->episode_length > 0 ? env->moving_phase_steps++ : 0;
++        const double t = step * static_cast<double>(env->step_dt);
++        env->global_phase = std::fmod(t, static_cast<double>(period)) / period;
++    } else if (params["align_mjlab"].as<bool>(false)) {
++        // MjLab observes t=0 before the first action, then t=step_dt.
++        env->global_phase = std::fmod(
++            std::max(0L, env->episode_length - 1) * static_cast<double>(env->step_dt),
++            static_cast<double>(period)) / period;
++    } else {
++        env->global_phase = std::fmod(env->global_phase + delta_phase, 1.0f);
++    }
+ 
+     std::vector<float> obs(2);
+     obs[0] = std::sin(env->global_phase * 2 * M_PI);
+     obs[1] = std::cos(env->global_phase * 2 * M_PI);
+ 
+-    if (cmd_norm < 0.1f)
++    if (cmd_norm < 0.1f && !keyboard_step)
+     {
+         obs[0] = 0.0f;
+         obs[1] = 0.0f;
+@@ -151,4 +226,4 @@ REGISTER_OBSERVATION(gait_phase)
+ }
+ 
+ }
+-}
+\ No newline at end of file
++}
+diff --git a/deploy/include/param.h b/deploy/include/param.h
+index dae4bb4..1d7b848 100644
+--- a/deploy/include/param.h
++++ b/deploy/include/param.h
+@@ -122,13 +122,16 @@ namespace po = boost::program_options;
+ inline po::variables_map helper(int argc, char** argv) 
+ {
+     bin_path = get_bin_path();
+-    load_config_file();
+ 
+     po::options_description desc("Unitree Controller");
+     desc.add_options()
+         ("help,h", "produce help message")
+         ("version,v", "show version")
+         ("log", "record log file")
++        ("config", po::value<std::string>(), "controller YAML file")
++        ("domain-id", po::value<int>()->default_value(0), "DDS domain ID")
++        ("policy-trace", po::value<std::string>(), "record observations/actions for simulation")
++        ("telemetry", po::value<std::string>(), "record real/simulation state and policy telemetry as CSV")
+         ("network,n", po::value<std::string>()->default_value(""), "dds network interface")
+         ;
+ 
+@@ -152,6 +155,19 @@ inline po::variables_map helper(int argc, char** argv)
+ #else
+     spdlog::set_level(spdlog::level::info);
+ #endif
++    if (vm.count("config")) {
++        const auto path = std::filesystem::absolute(vm["config"].as<std::string>());
++        proj_dir = config_dir = path.parent_path();
++        config = YAML::LoadFile(path);
++    } else {
++        load_config_file();
++    }
++    if (vm.count("policy-trace")) {
++        config["policy_trace"] = vm["policy-trace"].as<std::string>();
++    }
++    if (vm.count("telemetry")) {
++        config["telemetry"] = vm["telemetry"].as<std::string>();
++    }
+     if(vm.count("log"))
+     {
+         std::filesystem::create_directories(proj_dir / "log");
+@@ -161,4 +177,4 @@ inline po::variables_map helper(int argc, char** argv)
+     return vm;
+ }
+ 
+-}
+\ No newline at end of file
++}
+diff --git a/deploy/include/unitree_articulation.h b/deploy/include/unitree_articulation.h
+index 40b7572..859e65a 100644
+--- a/deploy/include/unitree_articulation.h
++++ b/deploy/include/unitree_articulation.h
+@@ -4,6 +4,16 @@
+ #pragma once
+ 
+ #include "isaaclab/assets/articulation/articulation.h"
++#include <cstring>
++
++template<typename Message>
++inline float sim_keyboard_vx(const Message& lowstate)
++{
++    unitree::common::REMOTE_DATA_RX value{};
++    std::memcpy(value.buff, lowstate.wireless_remote().data(), sizeof(value.buff));
++    const float vx = value.RF_RX.ly;
++    return vx >= -0.5f && vx <= 0.5f ? vx : 0;
++}
+ 
+ namespace unitree
+ {
+@@ -21,6 +31,12 @@ public:
+     void update() override
+     {
+         std::lock_guard<std::mutex> lock(lowstate->mutex_);
++        data.sim_tick_ms = lowstate->msg_.tick();
++        data.sim_command_vx = sim_keyboard_vx(lowstate->msg_);
++        if (data.joystick) {
++            if (data.joystick->RB.on_pressed) data.gear_fast = true;
++            if (data.joystick->LB.on_pressed) data.gear_fast = false;
++        }
+         // base_angular_velocity
+         for(int i(0); i<3; i++) {
+             data.root_ang_vel_b[i] = lowstate->msg_.imu_state().gyroscope()[i];
+diff --git a/deploy/robots/g1/CMakeLists.txt b/deploy/robots/g1/CMakeLists.txt
+index e3516ce..97592ac 100644
+--- a/deploy/robots/g1/CMakeLists.txt
++++ b/deploy/robots/g1/CMakeLists.txt
+@@ -2,10 +2,12 @@ cmake_minimum_required(VERSION 3.12)
+ project(g1_controller)
+ 
+ set(CMAKE_CXX_STANDARD 17)
++add_compile_definitions(G1_COMMISSIONING_ENABLED)
+ 
+ find_package(Boost REQUIRED COMPONENTS program_options)
+ find_package(yaml-cpp REQUIRED)
+ find_package(ZLIB REQUIRED)
++find_package(unitree_sdk2 REQUIRED)
+ 
+ if(CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64")
+     set(ONNXRUNTIME_DIR "${PROJECT_SOURCE_DIR}/../../thirdparty/onnxruntime-linux-x64-1.22.0")
+@@ -23,6 +25,14 @@ include_directories(
+   ${PROJECT_SOURCE_DIR}/../../thirdparty/cnpy
+ )
+ 
++add_executable(g1_state_timing ../../../tools/g1_state_timing.cpp)
++target_link_libraries(g1_state_timing PRIVATE unitree_sdk2 Boost::program_options pthread)
++
++add_executable(g1_first_day_fixture EXCLUDE_FROM_ALL ../../../tests/g1_first_day_fixture.cpp)
++target_link_libraries(g1_first_day_fixture PRIVATE unitree_sdk2 pthread)
++add_library(g1_ort_fault_fixture SHARED EXCLUDE_FROM_ALL ../../../tests/g1_ort_fault_fixture.cpp)
++target_link_libraries(g1_ort_fault_fixture PRIVATE ${CMAKE_DL_LIBS} pthread)
++
+ file(GLOB CNPY_SRC ${PROJECT_SOURCE_DIR}/../../thirdparty/cnpy/*.cpp)
+ 
+ add_library(cnpy_lib STATIC ${CNPY_SRC})
+@@ -46,6 +56,11 @@ file(GLOB_RECURSE ADD_SRC_LIST
+ )
+ 
+ add_library(${PROJECT_NAME}_lib ${ADD_SRC_LIST})
+-link_libraries(${PROJECT_NAME}_lib)
+ 
+-add_executable(g1_ctrl main.cpp)
+\ No newline at end of file
++add_executable(g1_ctrl main.cpp)
++target_link_libraries(g1_ctrl PRIVATE ${PROJECT_NAME}_lib)
++
++add_library(g1_phase_bench_lib STATIC EXCLUDE_FROM_ALL ${ADD_SRC_LIST})
++target_compile_definitions(g1_phase_bench_lib PUBLIC G1_COMMISSIONING_PHASE_BENCH)
++add_executable(g1_ctrl_phase_bench EXCLUDE_FROM_ALL main.cpp)
++target_link_libraries(g1_ctrl_phase_bench PRIVATE g1_phase_bench_lib)
+diff --git a/deploy/robots/g1/main.cpp b/deploy/robots/g1/main.cpp
+index faa6d97..afd7f9a 100644
+--- a/deploy/robots/g1/main.cpp
++++ b/deploy/robots/g1/main.cpp
+@@ -6,7 +6,7 @@
+ 
+ std::unique_ptr<LowCmd_t> FSMState::lowcmd = nullptr;
+ std::shared_ptr<LowState_t> FSMState::lowstate = nullptr;
+-std::shared_ptr<Keyboard> FSMState::keyboard = std::make_shared<Keyboard>();
++std::shared_ptr<Keyboard> FSMState::keyboard = nullptr;
+ 
+ void init_fsm_state()
+ {
+@@ -14,9 +14,7 @@ void init_fsm_state()
+     usleep(0.2 * 1e6);
+     if(!lowcmd_sub->isTimeout())
+     {
+-        spdlog::critical("The other process is using the lowcmd channel, please close it first.");
+-        unitree::robot::go2::shutdown();
+-        // exit(0);
++        throw std::runtime_error("Another process is publishing LowCmd; stop that controller before starting G1");
+     }
+     FSMState::lowcmd = std::make_unique<LowCmd_t>();
+     FSMState::lowstate = std::make_shared<LowState_t>();
+@@ -33,12 +31,33 @@ int main(int argc, char** argv)
+     std::cout << " --- Unitree Robotics --- \n";
+     std::cout << "     G1-29dof Controller \n";
+ 
+-    // Unitree DDS Config
+-    unitree::robot::ChannelFactory::Instance()->Init(0, vm["network"].as<std::string>());
++    const auto network = vm["network"].as<std::string>();
++    const auto domain = vm["domain-id"].as<int>();
++#ifdef G1_COMMISSIONING_PHASE_BENCH
++    if (network != "lo" || domain < 94 || domain > 97 || !param::config["commissioning"]) {
++        throw std::runtime_error("Phase bench requires loopback, a bench DDS domain (94-97) and commissioning limits");
++    }
++#endif
++    if ((param::config["simulation"] || vm.count("policy-trace")) && (network != "lo" || domain == 0)) {
++        throw std::runtime_error("Simulation mode requires loopback and a separate DDS domain");
++    }
++    if (const auto safety = param::config["commissioning"]) {
++        FSMState::commissioning = std::make_unique<CommissioningGuard>(safety);
++    }
++    if (!param::config["simulation"]) {
++        FSMState::keyboard = std::make_shared<Keyboard>();
++    }
++    unitree::robot::ChannelFactory::Instance()->Init(domain, network);
+ 
+     init_fsm_state();
+ 
+     FSMState::lowcmd->msg_.mode_machine() = 5; // 29dof
++    if (FSMState::commissioning) {
++        std::lock_guard<std::mutex> state_lock(FSMState::lowstate->mutex_);
++        if (FSMState::lowstate->msg_.mode_machine() != 5) {
++            throw std::runtime_error("First-day profile requires a confirmed 29-DoF LowState mode");
++        }
++    }
+     if(!FSMState::lowcmd->check_mode_machine(FSMState::lowstate)) {
+         spdlog::critical("Unmatched robot type.");
+         exit(-1);
+@@ -48,9 +67,16 @@ int main(int argc, char** argv)
+     auto fsm = std::make_unique<CtrlFSM>(param::config["FSM"]);
+     fsm->start();
+ 
+-    std::cout << "Press [L2 + Up] to enter FixStand mode.\n";
++    if (param::config["simulation"]["keyboard"].as<bool>(false)) {
++        spdlog::info("MuJoCo window: 1 = 0.30 m/s, 2 = 0.50 m/s, Space = stop");
++    } else {
++        if (param::config["telemetry"]) {
++            spdlog::info("Telemetry CSV: {}", param::config["telemetry"].as<std::string>());
++        }
++        std::cout << "Press [L2 + Up] to enter FixStand mode.\n";
+     std::cout << "And then press [R2 + A] to start controlling the robot.\n";
+-    std::cout << "And then press [R1 + A/B/Y/X] to control the robot dance.\n";
++        std::cout << "And then press [R1 + A/B/Y/X] to control the robot dance.\n";
++    }
+ 
+     while (true)
+     {
+diff --git a/deploy/robots/g1/src/State_RLBase.cpp b/deploy/robots/g1/src/State_RLBase.cpp
+index a354557..6723feb 100644
+--- a/deploy/robots/g1/src/State_RLBase.cpp
++++ b/deploy/robots/g1/src/State_RLBase.cpp
+@@ -2,6 +2,8 @@
+ #include "unitree_articulation.h"
+ #include "isaaclab/envs/mdp/observations/observations.h"
+ #include "isaaclab/envs/mdp/actions/joint_actions.h"
++#include <cmath>
++#include <stdexcept>
+ #include <unordered_map>
+ 
+ namespace isaaclab
+@@ -37,24 +39,65 @@ State_RLBase::State_RLBase(int state_mode, std::string state_string)
+     auto cfg = param::config["FSM"][state_string];
+     auto policy_dir = param::parser_policy_dir(cfg["policy_dir"].as<std::string>());
+ 
++    auto deploy_cfg = YAML::LoadFile(policy_dir / "params" / "deploy.yaml");
++    if (commissioning && !(commissioning->policy_timeout() >
++        std::chrono::duration<double>(deploy_cfg["step_dt"].as<double>()))) {
++        throw std::invalid_argument("First-day policy timeout must exceed the policy period");
++    }
++    if (const auto telemetry = param::config["telemetry"]) {
++        deploy_cfg["telemetry"] = telemetry.as<std::string>();
++    }
+     env = std::make_unique<isaaclab::ManagerBasedRLEnv>(
+-        YAML::LoadFile(policy_dir / "params" / "deploy.yaml"),
++        deploy_cfg,
+         std::make_shared<unitree::BaseArticulation<LowState_t::SharedPtr>>(FSMState::lowstate)
+     );
+     env->alg = std::make_unique<isaaclab::OrtRunner>(policy_dir / "exported" / "policy.onnx");
++    if (const auto stationary = cfg["stationary_policy_dir"]) {
++        if (!param::config["simulation"]["keyboard"].as<bool>(false)) {
++            throw std::runtime_error("stationary_policy_dir requires keyboard simulation");
++        }
++        const auto dir = param::parser_policy_dir(stationary.as<std::string>());
++        env->stationary_alg = std::make_unique<isaaclab::OrtRunner>(dir / "exported" / "policy.onnx");
++    }
+ 
+-    this->registered_checks.emplace_back(
+-        std::make_pair(
+-            [&]()->bool{ return isaaclab::mdp::bad_orientation(env.get(), 1.0); },
+-            FSMStringMap.right.at("Passive")
+-        )
+-    );
++    if (const auto trace = param::config["policy_trace"]) {
++        env->trace.open(trace.as<std::string>());
++        if (!env->trace) throw std::runtime_error("Cannot open policy trace");
++        env->trace << std::setprecision(9);
++        env->trace << "step,tick_ms";
++        for (int i = 0; i < 98; ++i) env->trace << ",obs" << i;
++        for (int i = 0; i < 29; ++i) env->trace << ",action" << i;
++        for (int i = 0; i < 29; ++i) env->trace << ",target" << i;
++        env->trace << '\n';
++        env->trace.setf(std::ios::unitbuf);
++    }
++
++    if (const auto tilt_limit = cfg["tilt_limit_rad"]) {
++        const auto limit = tilt_limit.as<float>();
++        if (!std::isfinite(limit) || limit <= 0.0f || limit >= std::acos(-1.0f)) {
++            throw std::invalid_argument("tilt_limit_rad must be between zero and pi");
++        }
++        registered_checks.emplace_back([min_upright = std::cos(limit)] {
++            std::lock_guard<std::mutex> lock(lowstate->mutex_);
++            const auto& q = lowstate->msg_.imu_state().quaternion();
++            const Eigen::Quaternionf orientation(q[0], q[1], q[2], q[3]);
++            const auto norm_squared = orientation.squaredNorm();
++            if (!std::isfinite(norm_squared) || norm_squared < 1e-6f ||
++                orientation.normalized().toRotationMatrix()(2, 2) < min_upright) {
++                spdlog::warn("Velocity tilt check requested Passive");
++                return true;
++            }
++            return false;
++        }, FSMStringMap.right.at("Passive"));
++    }
+ }
+ 
+ void State_RLBase::run()
+ {
+-    auto action = env->action_manager->processed_actions();
++    std::lock_guard<std::mutex> lock(target_mutex);
++    if (target.empty()) return;
++    const auto& action = target;
+     for(int i(0); i < env->robot->data.joint_ids_map.size(); i++) {
+         lowcmd->msg_.motor_cmd()[env->robot->data.joint_ids_map[i]].q() = action[i];
+     }
+-}
+\ No newline at end of file
++}
+diff --git a/simulate/CMakeLists.txt b/simulate/CMakeLists.txt
+index 3c961a8..b3c7330 100644
+--- a/simulate/CMakeLists.txt
++++ b/simulate/CMakeLists.txt
+@@ -43,4 +43,5 @@ link_libraries(
+ 
+ add_executable(unitree_mujoco ${SIM_SRC} src/main.cc)
+ 
+-add_executable(jstest src/joystick/jstest.cc src/joystick/joystick.cc)
+\ No newline at end of file
++add_executable(jstest src/joystick/jstest.cc src/joystick/joystick.cc)
++add_executable(g1_commissioning_mujoco EXCLUDE_FROM_ALL ../tests/g1_commissioning_mujoco.cpp)
+diff --git a/simulate/src/g1_gamepad.h b/simulate/src/g1_gamepad.h
+new file mode 100644
+index 0000000..6650cc6
+--- /dev/null
++++ b/simulate/src/g1_gamepad.h
+@@ -0,0 +1,117 @@
++#pragma once
++
++#include <array>
++#include <cmath>
++#include <cstdlib>
++#include <fstream>
++#include <iterator>
++#include <stdexcept>
++#include <string>
++
++#include <GLFW/glfw3.h>
++#include "g1_sim_input.h"
++
++// Poll GLFW on the viewer thread. Publish only the selected vx to the bridge.
++class G1GamepadInput
++{
++public:
++    explicit G1GamepadInput(G1SimInput& input, const std::string& mappings)
++        : input_(input), fast_speed_(std::getenv("G1_FAST_SPEED") ? 1.0f : 0.5f)
++    {
++        if (mappings.empty()) return;
++        std::ifstream file(mappings);
++        if (!file) throw std::runtime_error("Cannot open gamepad mappings " + mappings);
++        const std::string contents{std::istreambuf_iterator<char>(file), {}};
++        if (contents.empty() || !glfwUpdateGamepadMappings(contents.c_str()))
++            throw std::runtime_error("Invalid gamepad mappings " + mappings);
++    }
++
++    void poll(bool ready, bool focused)
++    {
++        GLFWgamepadstate state{};
++        if (joystick_ >= 0 && !glfwGetGamepadState(joystick_, &state)) {
++            std::cout << "Gamepad disconnected: " << name_ << std::endl;
++            joystick_ = -1;
++            stop();
++        }
++        if (joystick_ < 0 && !connect(state)) return;
++        if (!ready || !focused) {
++            stop();
++            status_ = !ready ? "Standing up" : "Focus the window and center the stick";
++            return;
++        }
++
++        const float y = state.axes[GLFW_GAMEPAD_AXIS_LEFT_Y];
++        const float turn = state.axes[GLFW_GAMEPAD_AXIS_RIGHT_X];
++        const bool cancel = state.buttons[GLFW_GAMEPAD_BUTTON_B] == GLFW_PRESS;
++        if (cancel || !std::isfinite(y) || !std::isfinite(turn)) stop();
++        if (!armed_) {
++            status_ = "Center both sticks and release B / Circle";
++            if (!cancel && std::abs(y) <= 0.20f && std::abs(turn) <= 0.20f) armed_ = true;
++            return;
++        }
++
++        const float forward = -y;
++        const float vx = input_.command.load();
++        float next = 0.0f;
++        if (forward >= (vx >= 0.65f * fast_speed_ ? 0.65f : 0.75f)) next = fast_speed_;
++        else if (forward >= (vx > 0.0f ? 0.20f : 0.30f)) next = 0.30f;
++        else if (reverse_enabled_ && -forward >= (vx <= -0.65f * fast_speed_ ? 0.65f : 0.75f)) next = -fast_speed_;
++        else if (reverse_enabled_ && -forward >= (vx < 0.0f ? 0.20f : 0.30f)) next = -0.30f;
++        // The DDS bridge sends the raw right-stick axis. The controller negates
++        // it to convert rightward stick motion to negative body yaw.
++        const float right_axis = std::clamp(turn * 0.25f, -0.25f, 0.25f);
++        input_.set_command(next, right_axis, "Gamepad");
++        status_ = "Ready";
++    }
++
++    std::string label() const
++    {
++        return joystick_ < 0 ? status_ : name_ + "\n" + status_;
++    }
++
++private:
++    void stop()
++    {
++        input_.set_command(0.0f, "Gamepad");
++        armed_ = false;
++    }
++
++    bool connect(GLFWgamepadstate& state)
++    {
++        bool unmapped = false;
++        for (int id = GLFW_JOYSTICK_1; id <= GLFW_JOYSTICK_LAST; ++id) {
++            if (!glfwJoystickPresent(id)) {
++                reported_[id] = false;
++                continue;
++            }
++            if (glfwGetGamepadState(id, &state)) {
++                joystick_ = id;
++                const char* name = glfwGetGamepadName(id);
++                name_ = name ? name : "Gamepad";
++                stop();
++                std::cout << "Gamepad connected: " << name_ << " (GLFW slot " << id << ')' << std::endl;
++                return true;
++            }
++            unmapped = true;
++            if (!reported_[id]) {
++                const char* name = glfwGetJoystickName(id);
++                const char* guid = glfwGetJoystickGUID(id);
++                std::cout << "Unmapped joystick: " << (name ? name : "unknown")
++                          << " GUID=" << (guid ? guid : "unknown") << std::endl;
++                reported_[id] = true;
++            }
++        }
++        status_ = unmapped ? "Gamepad needs a GLFW mapping" : "Connect a gamepad";
++        return false;
++    }
++
++    G1SimInput& input_;
++    std::array<bool, GLFW_JOYSTICK_LAST + 1> reported_{};
++    const bool reverse_enabled_ = std::getenv("G1_GAMEPAD_REVERSE") != nullptr;
++    const float fast_speed_;
++    int joystick_ = -1;
++    bool armed_ = false;
++    std::string name_;
++    std::string status_ = "Connect a gamepad";
++};
+diff --git a/simulate/src/g1_sim_input.h b/simulate/src/g1_sim_input.h
+new file mode 100644
+index 0000000..aa8f1da
+--- /dev/null
++++ b/simulate/src/g1_sim_input.h
+@@ -0,0 +1,70 @@
++#pragma once
++
++#include <atomic>
++#include <cstdlib>
++#include <iostream>
++#include <GLFW/glfw3.h>
++#include <unitree/dds_wrapper/common/unitree_joystick.hpp>
++
++class G1SimInput : public unitree::common::UnitreeJoystick
++{
++public:
++    G1SimInput() : fast_speed_(std::getenv("G1_FAST_SPEED") ? 1.0f : 0.5f) { ly.smooth = 1.0f; }
++
++    const bool reverse_keys = std::getenv("G1_KEYBOARD_REVERSE") != nullptr;
++
++    void key(int key)
++    {
++        switch (key) {
++        case GLFW_KEY_1: set_command(0.30f, 0.0f, 0, "Keyboard"); break;
++        case GLFW_KEY_2: set_command(fast_speed_, 0.0f, 0, "Keyboard"); break;
++        case GLFW_KEY_3: if (reverse_keys) set_command(-0.30f, 0.0f, 0, "Keyboard"); break;
++        case GLFW_KEY_4: if (reverse_keys) set_command(-fast_speed_, 0.0f, 0, "Keyboard"); break;
++        case GLFW_KEY_Q: set_command(0.0f, 0.0f, 1, "Keyboard"); break;
++        case GLFW_KEY_A: set_command(0.0f, 0.25f, 2, "Keyboard"); break;
++        case GLFW_KEY_D: set_command(0.0f, -0.25f, 3, "Keyboard"); break;
++        case GLFW_KEY_Z: set_command(0.30f, 0.25f, 0, "Keyboard"); break;
++        case GLFW_KEY_X: set_command(0.30f, -0.25f, 0, "Keyboard"); break;
++        case GLFW_KEY_C: set_command(fast_speed_, 0.25f, 0, "Keyboard"); break;
++        case GLFW_KEY_V: set_command(fast_speed_, -0.25f, 0, "Keyboard"); break;
++        case GLFW_KEY_R: if (reverse_keys) set_command(-0.30f, 0.25f, 0, "Keyboard"); break;
++        case GLFW_KEY_F: if (reverse_keys) set_command(-0.30f, -0.25f, 0, "Keyboard"); break;
++        case GLFW_KEY_T: if (reverse_keys) set_command(-fast_speed_, 0.25f, 0, "Keyboard"); break;
++        case GLFW_KEY_G: if (reverse_keys) set_command(-fast_speed_, -0.25f, 0, "Keyboard"); break;
++        case GLFW_KEY_SPACE: set_command(0.0f, 0.0f, 0, "Keyboard"); break;
++        default: return;
++        }
++    }
++
++    void set_command(float vx, const char* source)
++    {
++        set_command(vx, 0.0f, 0, source);
++    }
++
++    void set_command(float vx, float yaw, const char* source)
++    {
++        set_command(vx, yaw, 0, source);
++    }
++
++    void set_command(float vx, float yaw, int mode, const char* source)
++    {
++        const float old_vx = command.exchange(vx);
++        const float old_yaw = command_yaw.exchange(yaw);
++        const int old_mode = command_mode.exchange(mode);
++        if (source && (old_vx != vx || old_yaw != yaw || old_mode != mode))
++            std::cout << source << " vx=" << vx << " m/s yaw=" << yaw << " rad/s mode=" << mode << std::endl;
++    }
++
++    void update() override {
++        ly(command.load());
++        rx(command_yaw.load());
++        A(command_mode.load() == 1);
++        X(command_mode.load() == 2);
++        Y(command_mode.load() == 3);
++    }
++
++    std::atomic<float> command{0};
++    std::atomic<float> command_yaw{0};
++    std::atomic<int> command_mode{0};
++    const float fast_speed_;
++};
+diff --git a/simulate/src/main.cc b/simulate/src/main.cc
+index 11983ea..a9aa0c2 100755
+--- a/simulate/src/main.cc
++++ b/simulate/src/main.cc
+@@ -33,6 +33,7 @@
+ #include "simulate.h"
+ #include "array_safety.h"
+ #include "unitree_sdk2_bridge.h"
++#include "sim2sim_headless.h"
+ #include "param.h"
+ 
+ #define MUJOCO_PLUGIN_DIR "mujoco_plugin"
+@@ -672,12 +673,28 @@ int main(int argc, char **argv)
+ 
+   // Load simulation configuration
+   std::filesystem::path proj_dir = std::filesystem::path(getExecutableDir()).parent_path();
+-  param::config.load_from_yaml(proj_dir / "config.yaml");
+-  param::helper(argc, argv);
++  auto vm = param::helper(argc, argv, proj_dir / "config.yaml");
++  if (vm.count("config") && param::config.robot_scene.is_relative()) {
++    param::config.robot_scene = std::filesystem::absolute(vm["config"].as<std::string>()).parent_path() /
++      param::config.robot_scene;
++  }
+   if(param::config.robot_scene.is_relative()) {
+     param::config.robot_scene = proj_dir.parent_path() / param::config.robot_scene;
+   }
+ 
++  const bool gamepad = vm.count("gamepad");
++  const bool keyboard = vm.count("keyboard");
++  const auto gamepad_mappings = vm["gamepad-mappings"].as<std::string>();
++  if ((gamepad && keyboard) || (!gamepad && !gamepad_mappings.empty()))
++    throw std::runtime_error("Select one viewer input; --gamepad-mappings requires --gamepad");
++  if (vm.count("trace") || gamepad || keyboard || vm.count("key-script")) {
++    if (!vm.count("config")) throw std::runtime_error("Use --config with simulation options");
++    const auto trace = vm.count("trace") ? vm["trace"].as<std::string>() : std::string{};
++    const auto keys = vm.count("key-script") ? vm["key-script"].as<std::string>() : std::string{};
++    return run_sim2sim(trace, vm["seconds"].as<double>(), YAML::LoadFile(vm["config"].as<std::string>()),
++                       gamepad || keyboard, keys, gamepad, gamepad_mappings);
++  }
++
+   // simulate object encapsulates the UI
+   auto sim = std::make_unique<mj::Simulate>(
+     std::make_unique<mj::GlfwAdapter>(),
+diff --git a/simulate/src/param.h b/simulate/src/param.h
+index 76d1137..b33b50b 100644
+--- a/simulate/src/param.h
++++ b/simulate/src/param.h
+@@ -54,11 +54,18 @@ inline struct SimulationConfig
+ namespace po = boost::program_options;
+ 
+ //※ This function must be called at the beginning of main() function
+-inline po::variables_map helper(int argc, char** argv)
++inline po::variables_map helper(int argc, char** argv, const std::string& default_config)
+ {
+     po::options_description desc("Unitree Mujoco");
+     desc.add_options()
+         ("help,h", "Show help message")
++        ("config", po::value<std::string>(), "simulator YAML file")
++        ("keyboard", "interactive G1 keyboard viewer")
++        ("gamepad", "interactive G1 gamepad viewer")
++        ("gamepad-mappings", po::value<std::string>()->default_value(""), "optional GLFW gamepad mapping file")
++        ("key-script", po::value<std::string>(), "headless keyboard sequence, time_s then key per line")
++        ("trace", po::value<std::string>(), "headless G1 state trace")
++        ("seconds", po::value<double>()->default_value(8.0), "headless simulation duration")
+         ("domain_id,i", po::value<int>(&config.domain_id), "DDS domain ID; -i 0")
+         ("network,n", po::value<std::string>(&config.interface), "DDS network interface; -n eth0")
+         ("robot,r", po::value<std::string>(&config.robot), "Robot type; -r go2")
+@@ -67,6 +74,8 @@ inline po::variables_map helper(int argc, char** argv)
+ 
+     po::variables_map vm;
+     po::store(po::parse_command_line(argc, argv, desc), vm);
++    const auto filename = vm.count("config") ? vm["config"].as<std::string>() : default_config;
++    config.load_from_yaml(filename);
+     po::notify(vm);
+     
+     if (vm.count("help"))
+diff --git a/simulate/src/sim2sim_headless.h b/simulate/src/sim2sim_headless.h
+new file mode 100644
+index 0000000..51d693f
+--- /dev/null
++++ b/simulate/src/sim2sim_headless.h
+@@ -0,0 +1,241 @@
++#pragma once
++
++#include <fstream>
++#include <iomanip>
++#include <stdexcept>
++#include "g1_gamepad.h"
++
++struct G1ScriptKey {
++    double time;
++    int key;
++};
++
++inline double g1_base_heading(const mjData* data)
++{
++    const auto* q = data->qpos + 3;
++    return std::atan2(2 * (q[0] * q[3] + q[1] * q[2]), 1 - 2 * (q[2] * q[2] + q[3] * q[3]));
++}
++
++inline std::vector<G1ScriptKey> load_g1_keys(const std::string& path)
++{
++    if (path.empty()) return {};
++    std::ifstream file(path);
++    if (!file) throw std::runtime_error("Cannot open --key-script");
++    std::vector<G1ScriptKey> keys;
++    double time;
++    std::string name;
++    while (file >> time >> name) {
++        if (!std::isfinite(time) || time < 0 || (!keys.empty() && time <= keys.back().time))
++            throw std::runtime_error("Key times must be strictly increasing and nonnegative");
++        int key = name == "1" ? GLFW_KEY_1 : name == "2" ? GLFW_KEY_2 :
++                  name == "3" ? GLFW_KEY_3 : name == "4" ? GLFW_KEY_4 :
++                  name == "q" ? GLFW_KEY_Q : name == "a" ? GLFW_KEY_A :
++                  name == "d" ? GLFW_KEY_D : name == "z" ? GLFW_KEY_Z :
++                  name == "x" ? GLFW_KEY_X : name == "c" ? GLFW_KEY_C :
++                  name == "v" ? GLFW_KEY_V : name == "r" ? GLFW_KEY_R :
++                  name == "f" ? GLFW_KEY_F : name == "t" ? GLFW_KEY_T :
++                  name == "g" ? GLFW_KEY_G : name == "space" ? GLFW_KEY_SPACE :
++                  GLFW_KEY_UNKNOWN;
++        if (key == GLFW_KEY_UNKNOWN) throw std::runtime_error("Unknown scripted key " + name);
++        keys.push_back({time, key});
++    }
++    if (!file.eof() || keys.empty()) throw std::runtime_error("Invalid key script");
++    return keys;
++}
++
++inline int run_sim2sim(const std::string& trace_path, double duration, const YAML::Node& cfg,
++                       bool view, const std::string& key_script,
++                       bool use_gamepad, const std::string& gamepad_mappings)
++{
++    using namespace std::chrono;
++    if (param::config.interface != "lo" || param::config.domain_id == 0 ||
++        param::config.robot != "g1" || param::config.use_joystick || param::config.enable_elastic_band) {
++        throw std::runtime_error("G1 command simulation requires isolated loopback and the built-in joystick and band disabled");
++    }
++    auto keys = load_g1_keys(key_script);
++    if (view && !keys.empty()) throw std::runtime_error("Use --key-script only in headless mode");
++    double heading_gain = 0.0;
++    constexpr double yaw_limit = 0.20;
++    if (const char* value = std::getenv("G1_BENCH_HEADING_GAIN")) {
++        std::size_t end = 0;
++        const std::string option(value);
++        heading_gain = std::stod(option, &end);
++        if (view || keys.empty() || end != option.size() || !(0.0 < heading_gain && heading_gain <= 3.0))
++            throw std::runtime_error("Heading gain requires a headless key script and a value in (0, 3]");
++        std::cout << "Bench heading feedback gain=" << heading_gain << ", yaw clamp=" << yaw_limit << std::endl;
++    }
++    auto input = view || !keys.empty() ? std::make_shared<G1SimInput>() : nullptr;
++    char error[1024]{};
++    std::unique_ptr<mjModel, decltype(&mj_deleteModel)> model(
++        mj_loadXML(param::config.robot_scene.c_str(), nullptr, error, sizeof(error)), mj_deleteModel);
++    if (!model) throw std::runtime_error(error);
++    std::unique_ptr<mjData, decltype(&mj_deleteData)> data(mj_makeData(model.get()), mj_deleteData);
++    const auto initial = cfg["initial_qpos"].as<std::vector<double>>();
++    if (initial.size() != model->nq) throw std::runtime_error("Wrong initial_qpos size");
++    std::copy(initial.begin(), initial.end(), data->qpos);
++    mj_forward(model.get(), data.get());
++
++    std::ofstream trace;
++    if (!trace_path.empty()) {
++        trace.open(trace_path);
++        if (!trace) throw std::runtime_error("Cannot open sim trace");
++        trace << std::setprecision(12) << "time_s,ncon,kp0";
++        for (int i = 0; i < model->nq; ++i) trace << ",qpos" << i;
++        for (int i = 0; i < model->nv; ++i) trace << ",qvel" << i;
++        for (int i = 0; i < model->nu; ++i) trace << ",torque" << i;
++        for (int i = 0; i < model->nu; ++i) trace << ",target" << i;
++        trace << ",keyboard_vx\n";
++    }
++
++    unitree::robot::ChannelFactory::Instance()->Init(param::config.domain_id, param::config.interface);
++    G1Bridge bridge(model.get(), data.get(), input);
++    const int step_ms = std::lround(1000 * model->opt.timestep);
++    if (step_ms < 1 || std::abs(model->opt.timestep * 1000 - step_ms) > 1e-7)
++        throw std::runtime_error("G1 simulation requires integer milliseconds per physics step");
++
++    std::vector<mjtNum> snapshot = initial;
++    std::mutex snapshot_mutex;
++    std::atomic<bool> done{false};
++    std::atomic<bool> gamepad_ready{false};
++    std::exception_ptr physics_error;
++    auto physics = [&] {
++        try {
++            const auto begin = steady_clock::now();
++            auto next = begin;
++            size_t key_index = 0;
++            int ticks = 0;
++            bool started = false;
++            bool holding_heading = false;
++            double heading_reference = 0.0;
++            while (!done && data->time < duration - 1e-9) {
++                if (key_index < keys.size() && data->time + 1e-9 >= keys[key_index].time) {
++                    const int key = keys[key_index].key;
++                    const int previous = key_index ? keys[key_index - 1].key : GLFW_KEY_UNKNOWN;
++                    holding_heading = heading_gain > 0.0 && key == GLFW_KEY_2 &&
++                        (previous == GLFW_KEY_C || previous == GLFW_KEY_V);
++                    if (holding_heading) heading_reference = g1_base_heading(data.get());
++                    input->key(key);
++                    ++key_index;
++                }
++                if (holding_heading) {
++                    const double error = std::remainder(heading_reference - g1_base_heading(data.get()), 2 * M_PI);
++                    // The simulator encodes positive yaw through a negative right-stick value.
++                    const double correction = std::clamp(heading_gain * error, -yaw_limit, yaw_limit);
++                    input->set_command(input->fast_speed_, static_cast<float>(-correction), nullptr);
++                }
++                bridge.run();
++                {
++                    std::lock_guard<std::mutex> lock(bridge.lowcmd->mutex_);
++                    const auto kp = bridge.lowcmd->msg_.motor_cmd()[0].kp();
++                    if (!started && kp > 0) {
++                        started = true;
++                        std::cout << "FixStand ready" << std::endl;
++                    }
++                    if (started && ticks % step_ms == 0) {
++                        if (trace.is_open()) {
++                            trace << data->time << ',' << data->ncon << ',' << kp;
++                            for (int i = 0; i < model->nq; ++i) trace << ',' << data->qpos[i];
++                            for (int i = 0; i < model->nv; ++i) trace << ',' << data->qvel[i];
++                            for (int i = 0; i < model->nu; ++i) trace << ',' << data->ctrl[i];
++                            for (int i = 0; i < model->nu; ++i) trace << ',' << bridge.lowcmd->msg_.motor_cmd()[i].q();
++                            trace << ',' << (input ? input->command.load() : 0.f) << '\n';
++                        }
++                        mj_step(model.get(), data.get());
++                        if (use_gamepad && data->time >= 3.0) gamepad_ready = true;
++                        if (view) {
++                            std::lock_guard<std::mutex> snapshot_lock(snapshot_mutex);
++                            std::copy_n(data->qpos, model->nq, snapshot.begin());
++                        }
++                    }
++                }
++                if (!started && steady_clock::now() - begin > seconds(15))
++                    throw std::runtime_error("Timed out waiting for FixStand");
++                ++ticks;
++                next += milliseconds(1);
++                std::this_thread::sleep_until(next);
++            }
++            if (trace.is_open()) trace.flush();
++            std::cout << "Completed " << data->time << " simulated seconds" << std::endl;
++        } catch (...) {
++            physics_error = std::current_exception();
++        }
++        done = true;
++    };
++
++    if (view) {
++        if (!glfwInit()) throw std::runtime_error("Cannot initialize GLFW");
++        std::unique_ptr<G1GamepadInput> gamepad;
++        try {
++            if (use_gamepad) gamepad = std::make_unique<G1GamepadInput>(*input, gamepad_mappings);
++        } catch (...) {
++            glfwTerminate();
++            throw;
++        }
++        const char* title = use_gamepad ? "Unitree G1 | Gamepad" : input->reverse_keys ? "Unitree G1-040 | Keyboard: 1/2 FWD, 3/4 REV, Q step, A/D turn, Z/X slow turn, C/V fast turn, R/F slow REV turn, T/G fast REV turn, Space stop" : "Unitree G1 | 1: 0.30  2: 0.50  Space: stop  Esc: exit";
++        auto* window = glfwCreateWindow(1040, 680, title, nullptr, nullptr);
++        if (!window) {
++            glfwTerminate();
++            throw std::runtime_error("Cannot create MuJoCo keyboard window");
++        }
++        glfwMakeContextCurrent(window);
++        glfwSwapInterval(1);
++        glfwSetWindowUserPointer(window, use_gamepad ? nullptr : input.get());
++        glfwSetKeyCallback(window, [](GLFWwindow* w, int key, int, int event, int) {
++            if (event != GLFW_PRESS) return;
++            if (key == GLFW_KEY_ESCAPE) glfwSetWindowShouldClose(w, 1);
++            else if (auto* keyboard = static_cast<G1SimInput*>(glfwGetWindowUserPointer(w))) keyboard->key(key);
++        });
++
++        std::unique_ptr<mjData, decltype(&mj_deleteData)> render_data(mj_makeData(model.get()), mj_deleteData);
++        mjvScene scene;
++        mjvCamera camera;
++        mjvOption option;
++        mjrContext context;
++        mjv_defaultScene(&scene);
++        mjv_defaultCamera(&camera);
++        mjv_defaultOption(&option);
++        mjr_defaultContext(&context);
++        mjv_makeScene(model.get(), &scene, 1000);
++        mjr_makeContext(model.get(), &context, mjFONTSCALE_150);
++        camera.azimuth = 145;
++        camera.elevation = -15;
++        camera.distance = 2.8;
++        std::thread worker(physics);
++        while (!done && !glfwWindowShouldClose(window)) {
++            glfwPollEvents();
++            if (gamepad) gamepad->poll(gamepad_ready, glfwGetWindowAttrib(window, GLFW_FOCUSED));
++            {
++                std::lock_guard<std::mutex> lock(snapshot_mutex);
++                std::copy(snapshot.begin(), snapshot.end(), render_data->qpos);
++            }
++            mj_forward(model.get(), render_data.get());
++            camera.lookat[0] = render_data->qpos[0];
++            camera.lookat[1] = render_data->qpos[1];
++            camera.lookat[2] = 0.6;
++            mjv_updateScene(model.get(), render_data.get(), &option, nullptr, &camera, mjCAT_ALL, &scene);
++            mjrRect viewport{0, 0, 0, 0};
++            glfwGetFramebufferSize(window, &viewport.width, &viewport.height);
++            mjr_render(viewport, &scene, &context);
++            char velocity[64];
++            std::snprintf(velocity, sizeof(velocity), "Target vx %.2f m/s", input->command.load());
++            const std::string label = gamepad ? gamepad->label() + "\n" + velocity : velocity;
++            const char* controls = use_gamepad
++                ? "Left stick up   0.30 / 1.00 m/s\nCenter or B / Circle   Stop\nEsc   Close"
++                : input->reverse_keys ? "1/2 forward, 3/4 reverse\nQ step, A/D in-place turn\nZ/X slow turn, C/V fast turn\nR/F slow reverse turn, T/G fast reverse turn\nSpace stop, Esc close"
++                : "1/2 forward\nQ step, A/D in-place turn\nZ/X slow turn, C/V fast turn\nSpace stop, Esc close";
++            mjr_overlay(mjFONT_NORMAL, mjGRID_TOPLEFT, viewport,
++                        controls, label.c_str(), &context);
++            glfwSwapBuffers(window);
++        }
++        done = true;
++        worker.join();
++        mjr_freeContext(&context);
++        mjv_freeScene(&scene);
++        glfwDestroyWindow(window);
++        glfwTerminate();
++    } else {
++        physics();
++    }
++    if (physics_error) std::rethrow_exception(physics_error);
++    return 0;
++}
+diff --git a/simulate/src/unitree_sdk2_bridge.h b/simulate/src/unitree_sdk2_bridge.h
+index 9a5a0b6..e878355 100644
+--- a/simulate/src/unitree_sdk2_bridge.h
++++ b/simulate/src/unitree_sdk2_bridge.h
+@@ -19,8 +19,9 @@
+ class UnitreeSDK2BridgeBase
+ {
+ public:
+-    UnitreeSDK2BridgeBase(mjModel *model, mjData *data)
+-    : mj_model_(model), mj_data_(data)
++    UnitreeSDK2BridgeBase(mjModel *model, mjData *data,
++                          std::shared_ptr<unitree::common::UnitreeJoystick> input = {})
++    : mj_model_(model), mj_data_(data), joystick(std::move(input))
+     {
+         _check_sensor();
+         if(param::config.print_scene_information == 1) {
+@@ -155,7 +156,9 @@ using HighState_t = unitree::robot::go2::publisher::SportModeState;
+ using WirelessController_t = unitree::robot::go2::publisher::WirelessController;
+ 
+ public:
+-    RobotBridge(mjModel *model, mjData *data) : UnitreeSDK2BridgeBase(model, data)
++    RobotBridge(mjModel *model, mjData *data,
++                std::shared_ptr<unitree::common::UnitreeJoystick> input = {})
++      : UnitreeSDK2BridgeBase(model, data, std::move(input))
+     {
+         lowcmd = std::make_shared<LowCmd_t>("rt/lowcmd");
+         lowstate = std::make_unique<LowState_t>();
+@@ -259,7 +262,9 @@ using Go2Bridge = RobotBridge<unitree::robot::go2::subscription::LowCmd, unitree
+ class G1Bridge : public RobotBridge<unitree::robot::g1::subscription::LowCmd, unitree::robot::g1::publisher::LowState>
+ {
+ public:
+-    G1Bridge(mjModel *model, mjData *data) : RobotBridge(model, data)
++    G1Bridge(mjModel *model, mjData *data,
++             std::shared_ptr<unitree::common::UnitreeJoystick> input = {})
++      : RobotBridge(model, data, std::move(input))
+     {
+         if (param::config.robot.find("g1") != std::string::npos) {
+             auto* g1_lowstate = dynamic_cast<unitree::robot::g1::publisher::LowState*>(lowstate.get());
+diff --git a/tests/g1_commissioning_mujoco.cpp b/tests/g1_commissioning_mujoco.cpp
+new file mode 100644
+index 0000000..f65d927
+--- /dev/null
++++ b/tests/g1_commissioning_mujoco.cpp
+@@ -0,0 +1,231 @@
++// Native MuJoCo state source for the real-layout controller on an isolated DDS domain.
++#include <mujoco/mujoco.h>
++#include <unitree/dds_wrapper/robots/g1/g1_pub.h>
++#include <yaml-cpp/yaml.h>
++#include <algorithm>
++#include <chrono>
++#include <cmath>
++#include <cstdint>
++#include <cstring>
++#include <filesystem>
++#include <fstream>
++#include <iomanip>
++#include <iostream>
++#include <memory>
++#include <mutex>
++#include <stdexcept>
++#include <thread>
++#include <vector>
++
++namespace {
++using LowCmd = unitree_hg::msg::dds_::LowCmd_;
++constexpr int joint_count = 29;
++
++bool in_range(double time, double start, double end) {
++    return start <= time && time < end;
++}
++
++int address(const mjModel* model, const char* name) {
++    const int sensor = mj_name2id(model, mjOBJ_SENSOR, name);
++    if (sensor < 0) throw std::runtime_error(std::string("Missing sensor ") + name);
++    return model->sensor_adr[sensor];
++}
++
++struct EarlyDip {
++    double start_s;
++    double duration_s;
++    double speed_m_s;
++};
++
++double first_walk_command(double elapsed, double speed, double ramp, const std::string& joystick_profile,
++                          double pulse_width_s, const EarlyDip& dip) {
++    if (joystick_profile == "early-dip") {
++        return in_range(elapsed, dip.start_s, dip.start_s + dip.duration_s) ? dip.speed_m_s : speed;
++    }
++    if (joystick_profile != "standard") {
++        if (elapsed < 1.60) {
++            if (joystick_profile == "pulses" || joystick_profile == "weak-repush")
++                return std::fmod(elapsed, 0.32) < pulse_width_s ? 0.18 : 0.085;
++            return std::fmod(elapsed, 0.32) < 0.16 ? 0.11 : 0.09;
++        }
++        if (joystick_profile == "weak-repush" && elapsed < 2.40) return 0.13;
++        if (in_range(elapsed, 2.40, 3.04) && std::fmod(elapsed - 2.40, 0.32) < 0.16) return 0.09;
++    }
++    return ramp > 0 ? speed * std::min(elapsed / ramp, 1.0) : speed;
++}
++
++double forward_command(double time, double first_ramp_s, double startup_speed, double stop_hold_s,
++                       double walk_hold_s, int walks, const std::string& joystick_profile, double pulse_width_s,
++                       const EarlyDip& dip) {
++    for (int i = 0; i < walks; ++i) {
++        const double start = 6.0 + i * (walk_hold_s + stop_hold_s);
++        if (in_range(time, start, start + walk_hold_s)) {
++            const double speed = i < 2 ? startup_speed : 0.20;
++            return i == 0 ? first_walk_command(time - start, speed, first_ramp_s, joystick_profile, pulse_width_s, dip)
++                          : speed;
++        }
++    }
++    return 0.0;
++}
++}
++
++int main(int argc, char** argv) try {
++    if (argc != 6 && argc != 17 && (argc < 9 || argc > 14))
++        throw std::runtime_error("Usage: fixture SIM_CONFIG TRACE DOMAIN INITIAL_ROLL_DEG A_PRESS_S "
++                                 "[START_OFFSET_S FIRST_RAMP_S BASE_DURATION_S "
++                                 "[STARTUP_SPEED [STOP_HOLD_S [JOYSTICK_PROFILE [WALK_HOLD_S [PULSE_WIDTH_S "
++                                 "[DIP_START_S DIP_DURATION_S DIP_SPEED_M_S]]]]]]]");
++    const int domain = std::stoi(argv[3]);
++    const double roll_deg = std::stod(argv[4]);
++    const double a_press_s = std::stod(argv[5]);
++    const double start_offset_s = argc >= 9 ? std::stod(argv[6]) : 0.0;
++    const double first_ramp_s = argc >= 9 ? std::stod(argv[7]) : 0.0;
++    const double base_duration_s = argc >= 9 ? std::stod(argv[8]) : 34.0;
++    const double startup_speed = argc >= 10 ? std::stod(argv[9]) : 0.15;
++    const double stop_hold_s = argc >= 11 ? std::stod(argv[10]) : 3.0;
++    const std::string joystick_profile = argc >= 12 ? argv[11] : "standard";
++    const double walk_hold_s = argc >= 13 ? std::stod(argv[12]) : 4.0;
++    const double pulse_width_s = argc >= 14 ? std::stod(argv[13]) : 0.055;
++    const EarlyDip dip = argc == 17 ? EarlyDip{std::stod(argv[14]), std::stod(argv[15]), std::stod(argv[16])}
++                                  : EarlyDip{0.20, 0.16, 0.09};
++    if (domain < 94 || domain > 97 || !std::isfinite(roll_deg) || std::abs(roll_deg) > 5)
++        throw std::runtime_error("Use an isolated bench domain and an initial roll within five degrees");
++    if (!(a_press_s > 4.05 && a_press_s < 5.5)) throw std::runtime_error("Invalid bench A press time");
++    if (!(0.0 <= start_offset_s && start_offset_s <= 0.6 && 0.0 <= first_ramp_s && first_ramp_s <= 0.6)
++        || (base_duration_s != 20.0 && base_duration_s != 34.0)
++        || (startup_speed != 0.15 && !(base_duration_s == 20.0 && startup_speed == 0.20))
++        || !(0.12 <= stop_hold_s && stop_hold_s <= 3.0) || !(3.25 <= walk_hold_s && walk_hold_s <= 4.0))
++        throw std::runtime_error("Invalid commissioning experiment timing");
++    if (joystick_profile != "standard" && (first_ramp_s != 0.0 || walk_hold_s != 4.0 ||
++        (joystick_profile != "jitter" && joystick_profile != "pulses" &&
++         joystick_profile != "early-dip" && joystick_profile != "weak-repush")))
++        throw std::runtime_error("Invalid joystick profile or ramp combination");
++    if (!(0.02 <= pulse_width_s && pulse_width_s <= 0.16) ||
++        (joystick_profile != "pulses" && joystick_profile != "weak-repush" && pulse_width_s != 0.055))
++        throw std::runtime_error("Invalid joystick pulse width");
++    if (!(0.10 <= dip.start_s && dip.start_s <= 0.75 && 0.02 <= dip.duration_s && dip.duration_s <= 0.30 &&
++          0 <= dip.speed_m_s && dip.speed_m_s <= 0.13))
++        throw std::runtime_error("Invalid joystick dip settings");
++    const int walks = base_duration_s == 20.0 ? 2 : 4;
++    const double duration_s = base_duration_s + start_offset_s + (walks - 1) * (stop_hold_s - 3.0)
++                              + walks * (walk_hold_s - 4.0);
++    const auto config_path = std::filesystem::absolute(argv[1]);
++    const auto config = YAML::LoadFile(config_path.string());
++    const auto scene = config_path.parent_path() / config["robot_scene"].as<std::string>();
++    char load_error[1024]{};
++    std::unique_ptr<mjModel, decltype(&mj_deleteModel)> model(mj_loadXML(scene.c_str(), nullptr, load_error, sizeof(load_error)),
++                                                              &mj_deleteModel);
++    if (!model) throw std::runtime_error(load_error);
++    if (model->nu != joint_count || model->nq != 36 || model->nv != 35)
++        throw std::runtime_error("Expected the 29-joint G1 scene");
++    std::unique_ptr<mjData, decltype(&mj_deleteData)> data(mj_makeData(model.get()), &mj_deleteData);
++    const auto initial = config["initial_qpos"].as<std::vector<double>>();
++    if (initial.size() != static_cast<std::size_t>(model->nq)) throw std::runtime_error("Invalid initial pose");
++    std::copy(initial.begin(), initial.end(), data->qpos);
++    const double half_roll = roll_deg * std::acos(-1.0) / 360.0;
++    data->qpos[3] = std::cos(half_roll);
++    data->qpos[4] = std::sin(half_roll);
++    mj_forward(model.get(), data.get());
++    const int quat = address(model.get(), "imu_quat");
++    const int gyro = address(model.get(), "imu_gyro");
++    const int accel = address(model.get(), "imu_acc");
++    const int left = mj_name2id(model.get(), mjOBJ_BODY, "left_ankle_roll_link");
++    const int right = mj_name2id(model.get(), mjOBJ_BODY, "right_ankle_roll_link");
++    const int torso = mj_name2id(model.get(), mjOBJ_BODY, "torso_link");
++    if (left < 0 || right < 0 || torso < 0) throw std::runtime_error("Missing G1 body");
++
++    std::ofstream trace(argv[2]);
++    if (!trace) throw std::runtime_error("Cannot write trace");
++    trace << "time_s,requested_vx,active,kp0,left_contact,right_contact,torso_upright";
++    for (int i = 0; i < model->nq; ++i) trace << ",qpos" << i;
++    for (int i = 0; i < model->nv; ++i) trace << ",qvel" << i;
++    for (int i = 0; i < joint_count; ++i) trace << ",target" << i;
++    trace << ",left_x,left_y,right_x,right_y\n" << std::setprecision(10);
++
++    using unitree::robot::ChannelFactory;
++    ChannelFactory::Instance()->Init(domain, "lo");
++    unitree::robot::g1::publisher::LowState publisher;
++    LowCmd received{};
++    std::mutex command_mutex;
++    bool have_command = false;
++    auto channel = ChannelFactory::Instance()->CreateRecvChannel<LowCmd>("rt/lowcmd", [&](const void* frame) {
++        std::lock_guard<std::mutex> lock(command_mutex);
++        received = *static_cast<const LowCmd*>(frame);
++        have_command = true;
++    });
++
++    using namespace std::chrono;
++    const double dt = model->opt.timestep;
++    const auto period = duration_cast<steady_clock::duration>(std::chrono::duration<double>(dt));
++    auto next = steady_clock::now();
++    bool started = false;
++    for (int step = 0; step * dt < duration_s; ++step) {
++        const double t = step * dt;
++        const double vx = forward_command(t - start_offset_s, first_ramp_s, startup_speed, stop_hold_s,
++                                          walk_hold_s, walks, joystick_profile, pulse_width_s, dip);
++        unitree::common::REMOTE_DATA_RX remote{};
++        remote.RF_RX.btn.components.L2 = in_range(t, 1.85, 2.45);
++        remote.RF_RX.btn.components.up = in_range(t, 2.00, 2.45);
++        remote.RF_RX.btn.components.R2 = in_range(t, a_press_s - 0.15, a_press_s + 0.35);
++        remote.RF_RX.btn.components.A = in_range(t, a_press_s, a_press_s + 0.35);
++        remote.RF_RX.ly = static_cast<float>(vx / 0.30);
++        publisher.lock();
++        auto& state = publisher.msg_;
++        state.mode_machine(5);
++        state.tick(static_cast<std::uint32_t>(std::lround(1000 * t)));
++        std::memcpy(state.wireless_remote().data(), remote.buff, sizeof(remote.buff));
++        for (int i = 0; i < joint_count; ++i) {
++            auto& motor = state.motor_state()[i];
++            motor.q(data->sensordata[i]);
++            motor.dq(data->sensordata[i + joint_count]);
++            motor.tau_est(data->sensordata[i + 2 * joint_count]);
++        }
++        std::copy_n(data->sensordata + quat, 4, state.imu_state().quaternion().begin());
++        std::copy_n(data->sensordata + gyro, 3, state.imu_state().gyroscope().begin());
++        std::copy_n(data->sensordata + accel, 3, state.imu_state().accelerometer().begin());
++        publisher.unlockAndPublish();
++
++        LowCmd applied;
++        {
++            std::lock_guard<std::mutex> lock(command_mutex);
++            applied = received;
++        }
++        const auto& motors = applied.motor_cmd();
++        const bool active = motors[0].kp() > 0;
++        started = started || active;
++        for (int i = 0; i < joint_count; ++i) {
++            const auto& motor = motors[i];
++            data->ctrl[i] = motor.tau() + motor.kp() * (motor.q() - data->sensordata[i]) +
++                            motor.kd() * (motor.dq() - data->sensordata[i + joint_count]);
++        }
++        if (step % 5 == 0) {
++            bool on_left = false, on_right = false;
++            for (int c = 0; c < data->ncon; ++c) {
++                const auto& contact = data->contact[c];
++                const int first = model->geom_bodyid[contact.geom1];
++                const int second = model->geom_bodyid[contact.geom2];
++                const int foot = first == 0 ? second : second == 0 ? first : -1;
++                on_left = on_left || foot == left;
++                on_right = on_right || foot == right;
++            }
++            trace << t << ',' << vx << ',' << active << ',' << motors[0].kp()
++                  << ',' << on_left << ',' << on_right << ',' << data->xmat[9 * torso + 8];
++            for (int i = 0; i < model->nq; ++i) trace << ',' << data->qpos[i];
++            for (int i = 0; i < model->nv; ++i) trace << ',' << data->qvel[i];
++            for (int i = 0; i < joint_count; ++i) trace << ',' << motors[i].q();
++            trace << ',' << data->xpos[3 * left] << ',' << data->xpos[3 * left + 1]
++                  << ',' << data->xpos[3 * right] << ',' << data->xpos[3 * right + 1] << '\n';
++        }
++        // The fixture supports the initial pose until the first active FixStand command.
++        if (started) mj_step(model.get(), data.get());
++        next += period;
++        std::this_thread::sleep_until(next);
++    }
++    auto reader = channel->GetReader()->GetNative();
++    reader.close();
++    trace.flush();
++    return trace && have_command ? 0 : 1;
++} catch (const std::exception& e) {
++    std::cerr << e.what() << '\n';
++    return 1;
++}
+diff --git a/tests/g1_first_day_fixture.cpp b/tests/g1_first_day_fixture.cpp
+new file mode 100644
+index 0000000..99fdd2b
+--- /dev/null
++++ b/tests/g1_first_day_fixture.cpp
+@@ -0,0 +1,92 @@
++// Synthetic LowState publisher for a fixed loopback domain used by the bench test.
++#include <unitree/dds_wrapper/robots/g1/g1_pub.h>
++#include <array>
++#include <chrono>
++#include <fstream>
++#include <iomanip>
++#include <mutex>
++#include <string_view>
++#include <thread>
++
++int main(int argc, char** argv) {
++    const bool policy_faults = argc == 3 && std::string_view(argv[2]) == "policy-faults";
++    if (argc != 2 && !policy_faults) return 2;
++    using namespace std::chrono;
++    unitree::robot::ChannelFactory::Instance()->Init(91, "lo");
++    unitree::robot::g1::publisher::LowState publisher;
++    using LowCmd = unitree_hg::msg::dds_::LowCmd_;
++    std::ofstream output(argv[1]);
++    if (!output) return 1;
++    output << "time_ms,kp0";
++    for (int i = 0; i < 29; ++i) output << ",q" << i;
++    output << '\n' << std::setprecision(9);
++    std::mutex pose_mutex;
++    std::array<float, 29> pose{};
++    pose[28] = 0.28f;
++    const auto start = steady_clock::now();
++    auto commands = unitree::robot::ChannelFactory::Instance()->CreateRecvChannel<LowCmd>("rt/lowcmd", [&](const void* frame) {
++        const auto& motors = static_cast<const LowCmd*>(frame)->motor_cmd();
++        std::lock_guard<std::mutex> lock(pose_mutex);
++        output << duration_cast<microseconds>(steady_clock::now() - start).count() / 1000.0 << ',' << motors[0].kp();
++        for (std::size_t i = 0; i < pose.size(); ++i) {
++            output << ',' << motors[i].q();
++            if (motors[i].kp() > 0) pose[i] = motors[i].q();
++        }
++        output << '\n';
++    });
++    const auto between = [](int t, int begin, int end) { return begin <= t && t < end; };
++    auto next = start;
++    for (int tick = 0; tick < (policy_faults ? 12000 : 20700); tick += 4) {
++        unitree::common::REMOTE_DATA_RX remote{};
++        auto& buttons = remote.RF_RX.btn.components;
++        // Hold the filtered trigger before the button's rising edge.
++        buttons.L2 = between(tick, 1850, 2300) || between(tick, 6850, 7300)
++            || between(tick, 7850, 8300) || between(tick, 12350, 12800) || between(tick, 16850, 17300);
++        buttons.up = between(tick, 2000, 2300) || between(tick, 8000, 8300)
++            || between(tick, 12500, 12800) || between(tick, 17000, 17300);
++        buttons.B = between(tick, 7000, 7300);
++        buttons.R2 = between(tick, 2450, 2800) || between(tick, 4000, 4300) || between(tick, 4350, 4800)
++            || between(tick, 10250, 10700) || between(tick, 14750, 15200) || between(tick, 19250, 19700);
++        buttons.A = between(tick, 2600, 2800) || between(tick, 4150, 4300) || between(tick, 4500, 4800)
++            || between(tick, 10400, 10700) || between(tick, 14900, 15200) || between(tick, 19400, 19700);
++        if (policy_faults) {
++            buttons.L2 = between(tick, 1850, 2300) || between(tick, 4850, 5300);
++            buttons.up = between(tick, 2000, 2300) || between(tick, 5000, 5300);
++            buttons.B = false;
++            buttons.R2 = between(tick, 4350, 4800) || between(tick, 7250, 9050) || between(tick, 9250, 9700);
++            buttons.A = between(tick, 4500, 4800) || between(tick, 7400, 9050) || between(tick, 9400, 9700);
++        } else {
++            if (between(tick, 4000, 4300)) remote.RF_RX.rx = 1.0f;
++            if (between(tick, 5000, 5800)) remote.RF_RX.ly = 1.0f;
++            if (between(tick, 10750, 11450)) remote.RF_RX.ly = 1.0f / 3.0f;
++            if (between(tick, 15150, 15950)) remote.RF_RX.ly = 2.0f / 3.0f;
++            if (between(tick, 6000, 6700)) {
++                remote.RF_RX.ly = -1.0f;
++                remote.RF_RX.rx = 1.0f;
++                remote.RF_RX.lx = 0.5f;
++            }
++        }
++
++        publisher.lock();
++        auto& message = publisher.msg_;
++        message.mode_machine(5);
++        message.tick(between(tick, 16000, 16400) ? 16000 : tick);
++        message.imu_state().quaternion(!policy_faults && between(tick, 11500, 11800)
++            ? std::array<float, 4>{0.7071068f, 0.7071068f, 0.0f, 0.0f}
++            : std::array<float, 4>{1.0f, 0.0f, 0.0f, 0.0f});
++        std::memcpy(message.wireless_remote().data(), remote.buff, sizeof(remote.buff));
++        {
++            std::lock_guard<std::mutex> lock(pose_mutex);
++            for (std::size_t i = 0; i < pose.size(); ++i) message.motor_state()[i].q(pose[i]);
++        }
++        publisher.unlockAndPublish();
++        next += milliseconds(4);
++        std::this_thread::sleep_until(next);
++    }
++    // Let the controller exercise its real lowstate timeout after publishing stops.
++    std::this_thread::sleep_for(seconds(2));
++    auto reader = commands->GetReader()->GetNative();
++    reader.close();
++    output.flush();
++    return output ? 0 : 1;
++}
+diff --git a/tests/g1_ort_fault_fixture.cpp b/tests/g1_ort_fault_fixture.cpp
+new file mode 100644
+index 0000000..26246f1
+--- /dev/null
++++ b/tests/g1_ort_fault_fixture.cpp
+@@ -0,0 +1,56 @@
++// Test-only ONNX Runtime API wrapper for the isolated DDS controller bench.
++#include <onnxruntime_c_api.h>
++#include <atomic>
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <dlfcn.h>
++#include <thread>
++
++namespace {
++const OrtApiBase* runtime() noexcept {
++    static const auto get_base = reinterpret_cast<decltype(&OrtGetApiBase)>(dlsym(RTLD_NEXT, "OrtGetApiBase"));
++    if (!get_base) std::abort();
++    return get_base();
++}
++
++void record(const char* event) {
++    using namespace std::chrono;
++    const auto now = duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count();
++    std::fprintf(stderr, "ORT fixture %s %lld\n", event, static_cast<long long>(now));
++}
++
++OrtStatus* ORT_API_CALL run(OrtSession* session, const OrtRunOptions* options,
++                           const char* const* names, const OrtValue* const* values, size_t count,
++                           const char* const* output_names, size_t output_count, OrtValue** output) noexcept {
++    const auto* api = runtime()->GetApi(ORT_API_VERSION);
++    static std::atomic<int> calls{0};
++    const int call = ++calls;
++    if (call == 2) {
++        record("stall start");
++        std::this_thread::sleep_for(std::chrono::seconds(4));
++        record("stall end");
++    }
++    if (call == 17) {
++        record("inference error");
++        return api->CreateStatus(ORT_FAIL, "injected test inference failure");
++    }
++    return api->Run(session, options, names, values, count, output_names, output_count, output);
++}
++
++const OrtApi* ORT_API_CALL get_api(uint32_t version) noexcept {
++    const auto* api = runtime()->GetApi(version);
++    if (!api || version != ORT_API_VERSION) return api;
++    static const OrtApi hooked = [api] {
++        auto table = *api;
++        table.Run = run;
++        return table;
++    }();
++    return &hooked;
++}
++}
++
++const OrtApiBase* ORT_API_CALL OrtGetApiBase() noexcept {
++    static const OrtApiBase hooked{get_api, runtime()->GetVersionString};
++    return &hooked;
++}
+diff --git a/tools/g1_state_timing.cpp b/tools/g1_state_timing.cpp
+new file mode 100644
+index 0000000..49c4fbe
+--- /dev/null
++++ b/tools/g1_state_timing.cpp
+@@ -0,0 +1,206 @@
++// Passive G1 DDS capture. Timestamps use the receiver's monotonic clock.
++#include <unitree/idl/hg/LowCmd_.hpp>
++#include <unitree/idl/hg/LowState_.hpp>
++#include <unitree/robot/channel/channel_factory.hpp>
++#include <unitree/dds_wrapper/common/unitree_joystick.hpp>
++#include <boost/program_options.hpp>
++#include <array>
++#include <chrono>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <iostream>
++#include <memory>
++#include <mutex>
++#include <thread>
++#include <type_traits>
++#include <vector>
++
++namespace po = boost::program_options;
++using Clock = std::chrono::steady_clock;
++using LowState = unitree_hg::msg::dds_::LowState_;
++using LowCmd = unitree_hg::msg::dds_::LowCmd_;
++struct Sample {
++    std::int64_t arrival_ns;
++    std::uint32_t tick;
++};
++
++constexpr std::size_t kPolicyJoints = 29;
++
++struct CommandSample {
++    std::int64_t arrival_ns;
++    unsigned mode_pr, mode_machine;
++    struct Motor {
++        unsigned mode;
++        float q, dq, kp, kd, tau;
++    };
++    std::array<Motor, kPolicyJoints> motors;
++};
++
++std::int64_t arrival_ns() {
++    return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
++}
++
++void write_commands(FILE* file, const std::vector<CommandSample>& commands) {
++    std::fputs("arrival_steady_ns,mode_pr,mode_machine", file);
++    for (std::size_t i = 0; i < kPolicyJoints; ++i)
++        std::fprintf(file, ",mode%zu,q%zu,dq%zu,kp%zu,kd%zu,tau%zu", i, i, i, i, i, i);
++    std::fputc('\n', file);
++    for (const auto& sample : commands) {
++        std::fprintf(file, "%lld,%u,%u", static_cast<long long>(sample.arrival_ns),
++                     sample.mode_pr, sample.mode_machine);
++        for (const auto& motor : sample.motors)
++            std::fprintf(file, ",%u,%.9g,%.9g,%.9g,%.9g,%.9g",
++                         motor.mode, motor.q, motor.dq, motor.kp, motor.kd, motor.tau);
++        std::fputc('\n', file);
++    }
++    if (std::fflush(file) || std::ferror(file))
++        throw std::runtime_error("Error writing LowCmd capture");
++}
++
++struct JointSample {
++    float position, velocity, estimated_torque;
++    std::array<std::int16_t, 2> temperature;
++};
++
++struct StateDetails {
++    unsigned mode_machine;
++    std::array<float, 4> quaternion;
++    std::array<float, 3> gyroscope;
++    unsigned buttons;
++    std::array<float, 4> sticks;
++    std::array<JointSample, kPolicyJoints> joints;
++};
++
++StateDetails extract_details(const LowState& msg) {
++    unitree::common::REMOTE_DATA_RX remote{};
++    static_assert(sizeof(remote.buff) == std::tuple_size_v<std::decay_t<decltype(msg.wireless_remote())>>);
++    std::memcpy(remote.buff, msg.wireless_remote().data(), sizeof(remote.buff));
++    StateDetails details{
++        msg.mode_machine(), msg.imu_state().quaternion(), msg.imu_state().gyroscope(),
++        remote.RF_RX.btn.value, {remote.RF_RX.lx, remote.RF_RX.ly, remote.RF_RX.rx, remote.RF_RX.ry}, {}
++    };
++    for (std::size_t i = 0; i < details.joints.size(); ++i) {
++        const auto& motor = msg.motor_state()[i];
++        details.joints[i] = {motor.q(), motor.dq(), motor.tau_est(), motor.temperature()};
++    }
++    return details;
++}
++
++void write_details_header(FILE* file) {
++    std::fputs(",mode_machine,imu_qw,imu_qx,imu_qy,imu_qz,gyro_x,gyro_y,gyro_z,remote_buttons,lx,ly,rx,ry", file);
++    for (std::size_t i = 0; i < kPolicyJoints; ++i)
++        std::fprintf(file, ",q%zu,dq%zu,tau_est%zu,temp0_%zu,temp1_%zu", i, i, i, i, i);
++}
++
++void write_details(FILE* file, const StateDetails& details) {
++    std::fprintf(file, ",%u", details.mode_machine);
++    for (float value : details.quaternion) std::fprintf(file, ",%.9g", value);
++    for (float value : details.gyroscope) std::fprintf(file, ",%.9g", value);
++    std::fprintf(file, ",%u", details.buttons);
++    for (float value : details.sticks) std::fprintf(file, ",%.9g", value);
++    for (const JointSample& joint : details.joints)
++        std::fprintf(file, ",%.9g,%.9g,%.9g,%d,%d", joint.position, joint.velocity,
++                     joint.estimated_torque, joint.temperature[0], joint.temperature[1]);
++}
++
++int main(int argc, char** argv) try {
++    std::string network, output, commands_output;
++    int domain, seconds;
++    bool details;
++    po::options_description cli("Capture rt/lowstate and optionally rt/lowcmd");
++    cli.add_options()
++        ("help,h", "Show options")
++        ("network", po::value(&network)->required(), "DDS network interface")
++        ("domain", po::value(&domain)->required(), "DDS domain ID")
++        ("seconds", po::value(&seconds)->default_value(30), "Capture duration (1 to 300 seconds)")
++        ("details", po::bool_switch(&details), "Include IMU, handset axes and 29 motor slots")
++        ("commands-output", po::value(&commands_output), "Also subscribe to rt/lowcmd and save to a new CSV")
++        ("output", po::value(&output)->required(), "New CSV file");
++    po::variables_map args;
++    po::store(po::parse_command_line(argc, argv, cli), args);
++    if (args.count("help")) {
++        std::cout << cli << '\n';
++        return 0;
++    }
++    po::notify(args);
++    if (seconds < 1 || seconds > 300 || domain < 0 || network.empty())
++        throw std::runtime_error("Invalid duration, domain or network");
++    if (args.count("commands-output") && commands_output.empty())
++        throw std::runtime_error("A nonempty LowCmd output path is required");
++    std::unique_ptr<FILE, decltype(&std::fclose)> file(std::fopen(output.c_str(), "wx"), &std::fclose);
++    if (!file) {
++        std::perror(output.c_str());
++        return 1;
++    }
++    std::unique_ptr<FILE, decltype(&std::fclose)> command_file(nullptr, &std::fclose);
++    if (!commands_output.empty()) {
++        command_file.reset(std::fopen(commands_output.c_str(), "wx"));
++        if (!command_file) {
++            std::perror(commands_output.c_str());
++            return 1;
++        }
++    }
++    using namespace unitree::robot;
++    ChannelFactory::Instance()->Init(domain, network);
++    std::mutex mutex;
++    std::vector<Sample> samples;
++    samples.reserve(seconds * 2000);
++    std::vector<StateDetails> states;
++    if (details) states.reserve(seconds * 1000);
++    auto subscriber = ChannelFactory::Instance()->CreateRecvChannel<LowState>("rt/lowstate", [&](const void* message) {
++        std::lock_guard<std::mutex> guard(mutex);
++        const auto& msg = *static_cast<const LowState*>(message);
++        samples.push_back({arrival_ns(), msg.tick()});
++        if (details) states.push_back(extract_details(msg));
++    });
++    std::mutex command_mutex;
++    std::vector<CommandSample> commands;
++    ChannelPtr<LowCmd> command_subscriber;
++    if (command_file) {
++        commands.reserve(seconds * 1000);
++        command_subscriber = ChannelFactory::Instance()->CreateRecvChannel<LowCmd>("rt/lowcmd", [&](const void* message) {
++            std::lock_guard<std::mutex> guard(command_mutex);
++            const auto& msg = *static_cast<const LowCmd*>(message);
++            CommandSample sample{arrival_ns(), msg.mode_pr(), msg.mode_machine(), {}};
++            for (std::size_t i = 0; i < sample.motors.size(); ++i) {
++                const auto& motor = msg.motor_cmd()[i];
++                sample.motors[i] = {motor.mode(), motor.q(), motor.dq(), motor.kp(), motor.kd(), motor.tau()};
++            }
++            commands.push_back(sample);
++        });
++    }
++    std::this_thread::sleep_for(std::chrono::seconds(seconds));
++    // Close on this thread while the SDK channel still owns the reader and its listener.
++    // Releasing the last reference in the DDS callback can make it try to wait on itself.
++    auto state_reader = subscriber->GetReader()->GetNative();
++    state_reader.close();
++    if (command_subscriber) {
++        auto command_reader = command_subscriber->GetReader()->GetNative();
++        command_reader.close();
++        std::lock_guard<std::mutex> guard(command_mutex);
++        write_commands(command_file.get(), commands);
++        std::cout << "command_samples=" << commands.size() << " file=" << commands_output << '\n';
++        if (commands.empty()) std::cerr << "No LowCmd messages were observed.\n";
++    }
++    std::lock_guard<std::mutex> guard(mutex);
++    std::fputs("arrival_steady_ns,source_tick", file.get());
++    if (details) write_details_header(file.get());
++    std::fputc('\n', file.get());
++    for (std::size_t i = 0; i < samples.size(); ++i) {
++        std::fprintf(file.get(), "%lld,%u", static_cast<long long>(samples[i].arrival_ns), samples[i].tick);
++        if (details) write_details(file.get(), states[i]);
++        std::fputc('\n', file.get());
++    }
++    if (std::fflush(file.get()) || std::ferror(file.get()))
++        throw std::runtime_error("Error writing capture");
++    std::cout << "samples=" << samples.size() << " file=" << output << '\n';
++    if (samples.size() < 2) {
++        std::cerr << "Too few LowState messages; check the interface, domain and publisher.\n";
++        return 1;
++    }
++    return 0;
++} catch (const std::exception& error) {
++    std::cerr << error.what() << '\n';
++    return 1;
++}

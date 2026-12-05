@@ -1,0 +1,9 @@
+# Install with uv pip install --torch-backend cu128.
+torch==2.9.0+cu128
+torchvision==0.24.0+cu128
+mjlab==1.2.0
+mujoco-warp==3.5.0
+mujoco==3.5.0
+warp-lang==1.12.0
+# mjlab 1.2.0 imports SciPy in its terrain module without declaring it.
+scipy==1.17.1

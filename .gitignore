@@ -1,0 +1,10 @@
+/.venv*/
+__pycache__/
+*.pyc
+.env
+.env.*
+/unitree_rl_mjlab/
+/models/*
+!/models/README.md
+/runs/
+/evidence/g1-040*/
