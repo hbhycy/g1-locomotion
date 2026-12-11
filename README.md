@@ -28,6 +28,8 @@ https://github.com/user-attachments/assets/270edbc3-9a04-4271-8804-ab84f63608eb
 
 这段 **86 秒**的时间线取自历次训练与部署仿真录像。从早期的跌倒、站住却走不动，到交替迈步、跟随速度，再到 G1-040 的双档连续操控。并排画面沿用各阶段的评估条件，字幕注明指令或对照组。
 
+https://github.com/user-attachments/assets/e833a2f1-c453-4a1a-b84b-dd6d264cca1e
+
 [查看训练时间线 MP4](evidence/G1-training-timeline.mp4)
 
 | 视频时间 | 日期与实验 | 看点 |
