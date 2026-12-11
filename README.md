@@ -6,7 +6,9 @@
 
 G1-040 `36545` 在独立 Unitree MuJoCo 部署仿真中的 61 秒连续回放。慢档目标速度为 ±0.30 m/s，快档为 ±1.00 m/s。画面显示各段的速度指令、实测前向速度和转向指令。
 
-[播放完整演示（MP4）](evidence/G1-040-36545-demo.mp4)
+https://github.com/user-attachments/assets/270edbc3-9a04-4271-8804-ab84f63608eb
+
+[查看 MP4 原片](evidence/G1-040-36545-demo.mp4)
 
 | 视频时间 | 动作 |
 | --- | --- |
